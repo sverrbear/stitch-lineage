@@ -806,3 +806,93 @@ def test_committed_impact_baseline_follows_config_repository(
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["removed"] == [ORDER_TOTAL]
     assert "baseline: graph.json committed at main:.stitch/graph.json" in result.stderr
+
+
+def test_mixed_bi_build_preserves_both_provider_edges_offline(project):
+    """The historical --no-metabase CI path must not copy or drop Power BI edges twice."""
+    with (project / "stitch.yml").open("a") as config:
+        config.write(
+            "\npowerbi:\n  scan_file: powerbi.json\n"
+            "  tables:\n    - dataset_id: dataset\n      table: Orders\n"
+            "      dbt_model: model.demo.fct_orders\n"
+        )
+    (project / "powerbi.json").write_text(
+        json.dumps(
+            {
+                "workspaces": [
+                    {
+                        "id": "workspace",
+                        "datasets": [
+                            {
+                                "id": "dataset",
+                                "name": "Orders model",
+                                "tables": [
+                                    {"name": "Orders", "columns": [{"name": "order_total"}]}
+                                ],
+                            }
+                        ],
+                        "reports": [
+                            {"id": "report", "name": "Orders report", "datasetId": "dataset"}
+                        ],
+                    }
+                ]
+            }
+        )
+    )
+    _full_build()
+    graph = _graph(project)
+    assert graph.coverage.powerbi_fields_bound == 1
+    assert graph.coverage.mbql_cards_total > 0
+    (project / "powerbi.json").unlink()
+    result = runner.invoke(app, ["build", "--no-metabase", "--check"])
+    assert result.exit_code == 0, result.output
+
+
+def test_failed_powerbi_scan_preserves_graph_snapshots(project):
+    """A workspace-level retrieval error must never publish a partial graph."""
+    workspace_id = "11111111-1111-1111-1111-111111111111"
+    (project / "stitch.yml").write_text(
+        "powerbi:\n  scan_file: powerbi.json\n"
+        "  tables:\n    - dataset_id: dataset\n      table: Orders\n"
+        "      dbt_model: model.demo.fct_orders\n"
+    )
+    scan_file = project / "powerbi.json"
+    scan_file.write_text(
+        json.dumps(
+            {
+                "workspaces": [
+                    {
+                        "id": workspace_id,
+                        "datasets": [
+                            {
+                                "id": "dataset",
+                                "name": "Orders model",
+                                "tables": [
+                                    {"name": "Orders", "columns": [{"name": "order_total"}]}
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+    for _ in range(2):
+        result = runner.invoke(app, ["build"])
+        assert result.exit_code == 0, result.output
+    assert _graph(project).coverage.powerbi_fields_bound == 1
+    graph_path = project / ".stitch" / "graph.json"
+    previous_path = graph_path.with_name("graph.prev.json")
+    before, previous = graph_path.read_bytes(), previous_path.read_bytes()
+
+    scan_file.write_text(
+        json.dumps(
+            {
+                "workspaces": [{"id": workspace_id, "dataRetrievalState": "Failed"}],
+            }
+        )
+    )
+    result = runner.invoke(app, ["build"])
+    assert result.exit_code != 0, result.output
+    assert graph_path.read_bytes() == before
+    assert previous_path.read_bytes() == previous

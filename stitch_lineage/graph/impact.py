@@ -4,7 +4,7 @@ from collections import deque
 
 from pydantic import BaseModel, Field
 
-from stitch_lineage.graph.schema import EdgeType, Graph, Node, NodeType
+from stitch_lineage.graph.schema import POWERBI_NODE_TYPES, EdgeType, Graph, Node, NodeType
 from stitch_lineage.graph.search import search
 
 
@@ -237,6 +237,15 @@ def _gather_impact(
             "models": model_names,
             "cards": cards,
             "dashboards": extra_dashboards,
+            "powerbi": sorted(
+                (
+                    nodes_by_id[item.node_id]
+                    for item in impacted
+                    if item.node_type in POWERBI_NODE_TYPES
+                    and item.node_type is not NodeType.PBI_FIELD
+                ),
+                key=lambda n: (n.node_type, n.name, n.node_id),
+            ),
         }
 
     removed = sorted(diff.removed)
@@ -291,6 +300,9 @@ def format_build_summary(diff: ColumnDiff, report: ImpactReport) -> str | None:
         reach = f"{_plural(cards, 'card')} on {_plural(dashboards, 'dashboard')} affected"
     else:
         reach = f"{_plural(cards, 'card')} affected"
+    pbi = sum(t in (NodeType.PBI_REPORT, NodeType.PBI_DASHBOARD) for t in impacted.values())
+    if pbi:
+        reach += f"; {pbi} Power BI reports/dashboards potentially affected"
     return f"{line} -> {reach} (run 'stitch impact' for the tree)"
 
 
@@ -331,6 +343,16 @@ def format_github_comment(diff: ColumnDiff, report: ImpactReport, graph: Graph) 
                 [
                     f"{_plural(len(block['dashboards']), 'dashboard')}: "
                     f"{', '.join(block['dashboards'])}"
+                ]
+            )
+        if block["powerbi"]:
+            sections.append(
+                [
+                    "Power BI (potential impact):",
+                    *(
+                        f"{n.node_type.value.removeprefix('pbi_')}: {n.name}"
+                        for n in block["powerbi"]
+                    ),
                 ]
             )
         if not sections:
@@ -382,7 +404,13 @@ def format_slack_comment(diff: ColumnDiff, report: ImpactReport, graph: Graph) -
                 f"• {_plural(len(block['dashboards']), 'dashboard')}: "
                 f"{', '.join(block['dashboards'])}"
             )
-        if not (block["models"] or block["cards"] or block["dashboards"]):
+        if block["powerbi"]:
+            lines.append("• Power BI (potential impact):")
+            lines.extend(
+                f"    • {n.node_type.value.removeprefix('pbi_')}: {n.name}"
+                for n in block["powerbi"]
+            )
+        if not (block["models"] or block["cards"] or block["dashboards"] or block["powerbi"]):
             lines.append("• no downstream impact found")
         lines.append("")
     lines.append(f"_{_RENAME_NOTE}_")
@@ -441,6 +469,7 @@ class BlastRadius(BaseModel):
     fields: list[GraphRef] = Field(default_factory=list)
     cards: list[BlastCard] = Field(default_factory=list)
     dashboards: list[GraphRef] = Field(default_factory=list)
+    powerbi: list[GraphRef] = Field(default_factory=list)
     max_depth: int = 20
     truncated: bool = False
 
@@ -670,6 +699,7 @@ def column_blast_radius(graph: Graph, node_id: str, max_depth: int = 20) -> Blas
         fields=refs(NodeType.MB_FIELD),
         cards=cards,
         dashboards=refs(NodeType.MB_DASHBOARD),
+        powerbi=[ref for kind in sorted(POWERBI_NODE_TYPES) for ref in refs(kind)],
         max_depth=report.max_depth,
         truncated=report.truncated,
     )
@@ -706,6 +736,16 @@ def format_blast_radius(radius: BlastRadius) -> str:
     if radius.dashboards:
         names = ", ".join(item.label for item in radius.dashboards)
         sections.append([f"{_plural(len(radius.dashboards), 'dashboard')}: {names}"])
+    if radius.powerbi:
+        sections.append(
+            [
+                "Power BI (potential report/dashboard impact):",
+                *(
+                    f"{ref.node_type.value.removeprefix('pbi_')}: {ref.label}"
+                    for ref in radius.powerbi
+                ),
+            ]
+        )
     if not sections:
         sections.append(["no downstream impact found"])
 
@@ -750,6 +790,7 @@ class ImpactedColumn(BaseModel):
     models: list[str] = Field(default_factory=list)
     cards: list[ImpactedCard] = Field(default_factory=list)
     dashboards: list[str] = Field(default_factory=list)
+    powerbi: list[GraphRef] = Field(default_factory=list)
 
 
 class ImpactJson(BaseModel):
@@ -764,6 +805,8 @@ class ImpactJson(BaseModel):
     columns: list[ImpactedColumn] = Field(default_factory=list)
     card_count: int = 0
     dashboard_count: int = 0
+    powerbi_report_count: int = 0
+    powerbi_dashboard_count: int = 0
     max_depth: int = 20
     truncated: bool = False
 
@@ -820,6 +863,10 @@ def impact_json(diff: ColumnDiff, report: ImpactReport, graph: Graph) -> ImpactJ
                 cards=cards,
                 dashboards=sorted({dash for card in cards for dash in card.dashboards})
                 or block["dashboards"],
+                powerbi=[
+                    GraphRef(node_id=n.node_id, label=n.name, node_type=n.node_type)
+                    for n in block["powerbi"]
+                ],
             )
         )
 
@@ -835,6 +882,8 @@ def impact_json(diff: ColumnDiff, report: ImpactReport, graph: Graph) -> ImpactJ
         dashboard_count=sum(
             1 for node_type in impacted.values() if node_type is NodeType.MB_DASHBOARD
         ),
+        powerbi_report_count=sum(t is NodeType.PBI_REPORT for t in impacted.values()),
+        powerbi_dashboard_count=sum(t is NodeType.PBI_DASHBOARD for t in impacted.values()),
         max_depth=report.max_depth,
         truncated=report.truncated,
     )

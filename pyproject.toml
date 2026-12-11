@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "stitch-lineage"
 version = "0.5.0"
-description = "dbt <-> Metabase column impact, repair, and downstream usage"
+description = "dbt column impact and downstream usage across Metabase and Power BI"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,6 +14,7 @@ authors = [{ name = "Sverrir", email = "sverrir@smitten.fun" }]
 keywords = [
     "dbt",
     "metabase",
+    "power-bi",
     "lineage",
     "column-lineage",
     "data-catalog",
@@ -147,8 +148,8 @@ forbidden_modules = [
 # SPEC.md section 4's HTTP seam. It read "only io/metabase_client.py" until `stitch mend`
 # needed to post a Slack notice (issue #143); what the rule protects was never the file
 # count, it is that HTTP lives at the edge behind a NAMED client so everything above it is
-# testable with no network. Two clients, and no more without a spec change:
-# io/metabase_client.py and io/slack_webhook.py.
+# testable with no network: io/metabase_client.py, io/slack_webhook.py,
+# and io/powerbi_client.py.
 name = "only io HTTP clients speak HTTP"
 type = "forbidden"
 # direct imports only: cli may import metabase_client (which imports requests),
@@ -215,6 +216,7 @@ source_modules = ["stitch_lineage.app"]
 forbidden_modules = [
     "stitch_lineage.resolve",
     "stitch_lineage.io.metabase_client",
+    "stitch_lineage.io.powerbi_client",
 ]
 
 [[tool.importlinter.contracts]]
@@ -248,6 +250,7 @@ forbidden_modules = [
     "stitch_lineage.io.dbt_runner",
     "stitch_lineage.io.graph_store",
     "stitch_lineage.io.metabase_client",
+    "stitch_lineage.io.powerbi_client",
 ]
 # graph/schema.py is the data contract every layer codes against, and it owns the
 # endpoint hash used by the staged store. This one

@@ -33,7 +33,7 @@ export function presentLineage(
   for (const node of trace.nodes) {
     const modelId = node.node_type === 'column' ? modelIdOfColumn(node.node_id) : null
     const model = modelId ? index.nodesById.get(modelId) : undefined
-    const hidden = node.node_type === 'mb_field' && node.node_id !== rootId && !showBindings && incoming.has(node.node_id)
+    const hidden = (node.node_type === 'mb_field' || node.node_type === 'pbi_field') && node.node_id !== rootId && !showBindings && incoming.has(node.node_id)
     const id = hidden ? null : model?.node_id ?? node.node_id
     owner.set(node.node_id, id)
     if (id === null) continue
@@ -51,7 +51,7 @@ export function presentLineage(
     outgoing.set(edge.from, list)
     const from = owner.get(edge.from)
     const field = index.nodesById.get(edge.to)
-    if (from && field?.node_type === 'mb_field') {
+    if (from && field && (field.node_type === 'mb_field' || field.node_type === 'pbi_field')) {
       const bindings = blocks.get(from)?.bindings
       if (bindings && !bindings.some((item) => item.node_id === field.node_id)) bindings.push(field)
     }

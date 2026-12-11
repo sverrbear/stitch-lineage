@@ -30,7 +30,7 @@ def _searchable_text(node: Node) -> list[tuple[str, str]]:
     fields = [("name", node.name), ("node_id", _id_tail(node.node_id))]
     if node.description:
         fields.append(("description", node.description))
-    for key in ("title", "collection_name", "collection"):
+    for key in ("title", "collection_name", "collection", "workspace_name", "dataset_name"):
         value = node.properties.get(key)
         if isinstance(value, str) and value:
             fields.append((f"properties.{key}", value))
@@ -79,6 +79,19 @@ def _context(node: Node, nodes_by_id: dict[str, Node]) -> str | None:
             if isinstance(value, str) and value:
                 return value
         return None
+    if node.node_type.value.startswith("pbi_"):
+        return (
+            " / ".join(
+                str(v)
+                for v in (
+                    node.properties.get("workspace_name"),
+                    node.properties.get("dataset_name"),
+                    node.table,
+                )
+                if v
+            )
+            or None
+        )
     if node.table:
         return f"{node.schema_}.{node.table}" if node.schema_ else node.table
     return None

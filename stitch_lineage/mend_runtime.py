@@ -96,6 +96,8 @@ class MendRuntime:
         return cfg, baseline, current, fingerprint
 
     def _connected(self, cfg: StitchConfig):
+        if cfg.metabase is None:
+            raise MendReviewError("Mend supports Metabase only; Power BI is read-only.", 503)
         restore_api_key(cfg)
         try:
             cfg.metabase.require_env()
@@ -125,7 +127,11 @@ class MendRuntime:
         diff = diff_columns(baseline, current)
         old_nodes = {n.node_id: n for n in baseline.nodes}
         new_nodes = {n.node_id: n for n in current.nodes}
-        bound = {edge.from_ for edge in current.edges if edge.edge_type is EdgeType.BINDS_TO}
+        bound = {
+            edge.from_
+            for edge in current.edges
+            if edge.edge_type is EdgeType.BINDS_TO and edge.to.startswith("mb_field::")
+        }
         return {
             "state": "ready" if diff.removed else "no-removed-columns",
             "current": {"file": self.graph_path.name, "generated_at": current.generated_at},
@@ -354,6 +360,7 @@ def _live_bindings(graph: Graph, payload: MetabasePayload) -> Graph:
                 e
                 for e in graph.edges
                 if e.edge_type is not EdgeType.BINDS_TO
+                or not e.to.startswith("mb_field::")
                 or (
                     e.to in live
                     and e.to in nodes

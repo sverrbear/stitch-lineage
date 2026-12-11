@@ -73,7 +73,8 @@ stitch_lineage/
     metabase.py        #  │ unit-testable offline against cached payloads
     bind.py            # ─┘
   io/
-    metabase_client.py # requests + retry + cache; the only file that does HTTP
+    metabase_client.py # requests + retry + cache
+    powerbi_client.py # read-only workspace scanner
     artifacts.py       # reads manifest/catalog from target/
     graph_store.py     # read/write .stitch/graph.json, deterministic ordering
   graph/
@@ -94,7 +95,7 @@ stitch_lineage/
 Seam rules, enforced with `import-linter` in CI, not discipline:
 
 - `resolve/` imports neither `requests` nor filesystem code. Dicts in, node/edge lists out.
-- Only `io/metabase_client.py` performs HTTP. Only `write/yaml_writer.py` touches model YAML.
+- Only named `io/` clients perform HTTP. Only `write/yaml_writer.py` touches model YAML.
 - `graph/impact.py` and `app/` depend on `graph/schema.py` and `graph.json` — never on `resolve/` or `io/`.
 
 This is the one non-negotiable rule. It's what makes a Looker or BigQuery resolver a new module instead of a fork, and it's what kept the resolver identical across three architecture rewrites of this spec.
@@ -584,7 +585,7 @@ Repointing needs the **new** field ids, which exist only after the warehouse has
 
 Two additions to §4, both of them the existing rules holding rather than bending:
 
-- The HTTP seam now reads **only `io/` clients speak HTTP** — `io/metabase_client.py` and `io/slack_webhook.py`. What the rule protects was never the file count; it is that HTTP lives at the edge behind a named client so everything above it is testable with no network. Two clients, and no more without a spec change.
+- The HTTP seam now reads **only `io/` clients speak HTTP** — `io/metabase_client.py` and `io/slack_webhook.py`. What the rule protects was never the file count; it is that HTTP lives at the edge behind a named client so everything above it is testable with no network. The Power BI scanner adds `io/powerbi_client.py` as a third named client.
 - `mend/` splits the same way `resolve/` and `io/` do: `plan`, `rewrite`, `render` and `models` are **pure** (graphs and raw payloads in, a plan out) and `apply` is the only module that reaches `io/`. Both are `import-linter` contracts. Rewriting reuses the resolver's own shape vocabulary rather than carrying a second opinion about where a field ref can hide — rewriting is the inverse of the walk, and two walkers would diverge on the first Metabase upgrade.
 
 ### 14.6 Out of scope
@@ -649,3 +650,32 @@ The result retains per-card stale/skipped/failed/manual outcomes, distinguishes 
 rollback from rollback failure, and treats dashboard partial failures as failures. Static
 exports advertise Mend disabled; their client also refuses all Mend requests even if hosted
 beside an API. Existing same-origin and loopback Host protections cover the routes.
+
+### Power BI metadata connector (read-only)
+
+`powerbi` is an optional sibling of `metabase` in stitch.yml; at least one is required.
+The connector accepts either an Entra application identity (environment reference for its
+secret, explicit workspace UUIDs) or a local WorkspaceInfo scanner result. The I/O layer
+handles authentication, bounded scan polling, batches of at most 100 workspaces and JSON
+loading. Workspace-level retrieval failures and malformed metadata fail the build before
+graph publication; transient requests are retried only when safe. The pure resolver creates
+`pbi_field`, `pbi_dataset`, `pbi_report` and
+`pbi_dashboard` nodes. Dataset/report/dashboard identifiers are provider IDs; field ids
+are deterministic hashes of dataset, table and column identity. The graph schema version
+remains 1 with additive node types and coverage counters.
+
+Flow is dbt column `binds_to` Power BI field `consumed_by` semantic model `consumed_by`
+report `appears_on` dashboard. Tiles may refer directly to a semantic model; known upstream
+model dependencies from `upstreamDatasets` compose through inferred edges. Column binding
+is inferred only for direct SQL navigation with a configured server/database mapping that
+explicitly opts in to `assume_name_preserving_columns`; the scanner cannot establish
+physical source-column identity. Reviewed explicit table/column mappings are declared; no
+fuzzy matching. Report and dashboard impact through a semantic model is inferred: the scanner cannot establish individual
+visual usage. Unbound fields, missing or stale schemas, missing model associations and
+upstream model or dashboard tile references to unscanned assets are reported via coverage and
+`doctor --powerbi`. No measure/DAX or complex M resolver
+and no Power BI writes. Graph-only commands and historical offline builds continue to
+work without credentials; `--no-powerbi` reuses and rebinds existing Power BI nodes.
+All environment references used by Power BI binding configuration must resolve before
+a build, including an offline rebuild. Graph-only commands still tolerate missing variables.
+Mend remains Metabase-only, including in mixed graphs.

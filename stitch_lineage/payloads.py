@@ -42,3 +42,22 @@ class MetabasePayload(BaseModel):
     dashboards: list[dict[str, Any]] = Field(default_factory=list)
     collections: list[dict[str, Any]] = Field(default_factory=list)
     snippets: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PowerBIDatabaseMapping(BaseModel):
+    server: str
+    database: str
+    dbt_database: str
+    table_prefix: str = ""
+    # The admin scan contains semantic column display names, not physical column
+    # identities. Opt in only for datasets known to preserve those names.
+    assume_name_preserving_columns: bool = False
+
+
+class PowerBITableMapping(BaseModel):
+    dataset_id: str
+    table: str
+    dbt_model: str
+    # Semantic column -> physical dbt column. Empty map asserts name-preserving columns;
+    # nonempty map binds only the reviewed columns named here.
+    columns: dict[str, str] = Field(default_factory=dict)

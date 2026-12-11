@@ -2259,6 +2259,10 @@ kbd {
   border-left: 3px solid var(--snowflake);
 }
 
+.flow-node.system-powerbi {
+  border-left: 3px solid #e5b329;
+}
+
 .flow-node.system-metabase {
   border-left: 3px solid var(--metabase);
 }

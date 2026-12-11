@@ -175,7 +175,26 @@ export const copy = {
   },
 
   /** The same fact as a row in the detail panel, where there is room for a sentence. */
+  powerbi: {
+    open: 'Open in Power BI',
+    badge: 'Power BI (BI)',
+    impact: 'Power BI impact',
+    potentialCount: (count: number) => `${count} Power BI reports/dashboards (potential)`,
+    potential: 'Potential report and dashboard impact through semantic models. Individual visual usage is not resolved.',
+    noDependency: 'No Power BI dependency resolved.',
+    workspace: 'Workspace',
+    semanticModel: 'Semantic model',
+    table: 'Table',
+    type: 'Type',
+    readOnly: 'Read-only metadata. Report and dashboard dependencies are potential, not visual-level usage.',
+    missingSchema: 'Semantic model schema is unavailable.',
+    staleSchema: 'Semantic model schema may be stale.',
+    upstream: 'Upstream dependencies',
+    downstream: 'Downstream dependencies',
+  },
+
   managedBy: {
+    powerbi: 'Power BI',
     label: 'Managed by',
     dbt: 'dbt - the pipeline builds this table',
     snowflake: 'Nothing in dbt — a source table, landed in Snowflake',
