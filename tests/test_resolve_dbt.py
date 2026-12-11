@@ -1811,3 +1811,213 @@ def test_a_relationships_test_carries_the_arity_written_beside_it():
         (edge,) = _edges(resolve_dbt(manifest, {}), EdgeType.RELATES_TO)
         assert edge.confidence == Confidence.VALIDATED
         assert edge.evidence["relationship_type"] == cardinality
+
+
+def test_fabric_tsql_lineage_and_projection_inventory():
+    source_id = "source.demo.raw.orders"
+    model = _model(
+        "stg_orders",
+        compiled=(
+            "SELECT TOP (10) [Order ID] AS [Order Key], "
+            "CAST(ISNULL([Amount], 0) AS decimal(12, 2)) AS NetAmount "
+            "FROM [Sales Warehouse].[dbo].[Raw Orders]"
+        ),
+        deps=[source_id],
+    )
+    model["database"] = "Sales Warehouse"
+    downstream = _model(
+        "mart_orders",
+        compiled="SELECT * FROM [Sales Warehouse].[marts].[stg_orders]",
+        deps=[model["unique_id"]],
+    )
+    downstream["database"] = "Sales Warehouse"
+    manifest = {
+        "metadata": {"adapter_type": "fabric"},
+        "nodes": {m["unique_id"]: m for m in (downstream, model)},
+        "sources": {
+            source_id: {
+                "name": "orders",
+                "identifier": "Raw Orders",
+                "database": "Sales Warehouse",
+                "schema": "dbo",
+                "columns": {name: _column(name) for name in ("Order ID", "Amount")},
+            }
+        },
+    }
+    catalog = {
+        "sources": {
+            source_id: {
+                "metadata": {"database": "Sales Warehouse", "schema": "dbo", "name": "Raw Orders"},
+                "columns": {
+                    "Order ID": {"name": "Order ID", "type": "int"},
+                    "Amount": {"name": "Amount", "type": "decimal(10,2)"},
+                },
+            }
+        },
+        "nodes": {},
+    }
+    result = resolve_dbt(manifest, catalog, infer_types=True)
+    stage = model["unique_id"]
+    mart = downstream["unique_id"]
+    assert _edge_pairs(result, EdgeType.FEEDS) == {
+        (f"{source_id}::order id", f"{stage}::order key"),
+        (f"{source_id}::amount", f"{stage}::netamount"),
+        (f"{stage}::order key", f"{mart}::order key"),
+        (f"{stage}::netamount", f"{mart}::netamount"),
+    }
+    assert result.columns_traced == result.columns_total == 4
+    assert _node(result, f"{stage}::order key").name == "Order Key"
+    assert _node(result, f"{stage}::netamount").properties["defined_as"]["sql"] in {
+        "CAST(ISNULL([Amount], 0) AS NUMERIC(12, 2))",
+        # Older supported SQLGlot versions render ISNULL as COALESCE.
+        "CAST(COALESCE([Amount], 0) AS NUMERIC(12, 2))",
+    }
+    assert result.inferred_types[f"{stage}::netamount"] == "NUMERIC(12, 2)"
+    assert _node(result, source_id).properties["warehouse"] == "fabric"
+    assert _node(result, f"{source_id}::order id").properties["warehouse"] == "fabric"
+
+
+def _fabric_source(name, columns):
+    return {
+        "name": name,
+        "identifier": name,
+        "database": "analytics",
+        "schema": "dbo",
+        "columns": {column: _column(column) for column in columns},
+    }
+
+
+@pytest.mark.parametrize("catalogued", [False, True])
+def test_fabric_case_distinct_source_columns_are_reported_not_collapsed(catalogued):
+    src = "source.demo.raw.orders"
+    stage = "model.demo.orders"
+    manifest = {
+        "metadata": {"adapter_type": "fabric"},
+        "sources": {src: _fabric_source("orders", ("ID", "id", "Amount"))},
+        "nodes": {
+            stage: _model(
+                "orders",
+                compiled=(
+                    "select [ID] as upper_id, [id] as lower_id, [Amount] as total "
+                    "from [analytics].[dbo].[orders]"
+                ),
+                deps=[src],
+            ),
+        },
+    }
+    catalog = (
+        {
+            "sources": {
+                src: {
+                    "metadata": {"database": "analytics", "schema": "dbo", "name": "orders"},
+                    "columns": {
+                        name: {"name": name, "type": "int"} for name in ("ID", "id", "Amount")
+                    },
+                },
+            }
+        }
+        if catalogued
+        else {}
+    )
+    result = resolve_dbt(manifest, catalog)
+    assert result.identifier_conflicts == [f"{src}: ID, id"]
+    assert _node(result, src).properties["identifier_conflicts"] == [["ID", "id"]]
+    assert not any(n.node_id == f"{src}::id" for n in result.nodes)
+    assert _edge_pairs(result, EdgeType.FEEDS) == {(f"{src}::amount", f"{stage}::total")}
+    assert result.untraced_columns == [f"{stage}::lower_id", f"{stage}::upper_id"]
+    assert _node(result, f"{src}::amount").name == "Amount"
+
+
+def test_fabric_case_distinct_model_outputs_are_reported_even_when_expanding_star():
+    src = "source.demo.raw.orders"
+    stage = "model.demo.orders"
+    mart = "model.demo.mart"
+    result = resolve_dbt(
+        {
+            "metadata": {"adapter_type": "fabric"},
+            "sources": {src: _fabric_source("orders", ("first", "second", "Third"))},
+            "nodes": {
+                stage: _model(
+                    "orders",
+                    compiled=(
+                        "select [first] as [ID], [second] as [id], [Third] "
+                        "from [analytics].[dbo].[orders]"
+                    ),
+                    deps=[src],
+                ),
+                mart: _model(
+                    "mart", compiled="select * from [analytics].[marts].[orders]", deps=[stage]
+                ),
+            },
+        },
+        {},
+    )
+    assert result.identifier_conflicts == [f"{mart}: ID, id", f"{stage}: ID, id"]
+    assert not any(n.node_id in (f"{stage}::id", f"{mart}::id") for n in result.nodes)
+    assert _edge_pairs(result, EdgeType.FEEDS) == {
+        (f"{src}::third", f"{stage}::third"),
+        (f"{stage}::third", f"{mart}::third"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("relation", "column"),
+    [
+        ("[analytics].[dbo].[orders]", "[amount]"),
+        ("[analytics].[dbo].[Orders]", "[Amount]"),
+        ("[analytics].[DBO].[orders]", "[Amount]"),
+        ("[Analytics].[dbo].[orders]", "[Amount]"),
+    ],
+)
+def test_fabric_case_only_sql_mismatch_cannot_resolve(relation, column):
+    src = "source.demo.raw.orders"
+    stage = "model.demo.orders"
+    result = resolve_dbt(
+        {
+            "metadata": {"adapter_type": "fabric"},
+            "sources": {src: _fabric_source("orders", ("Amount",))},
+            "nodes": {
+                stage: _model(
+                    "orders",
+                    compiled=f"select {column} as total from {relation}",
+                    deps=[src],
+                ),
+            },
+        },
+        {},
+    )
+    assert _edge_pairs(result, EdgeType.FEEDS) == set()
+    assert result.untraced_columns == [f"{stage}::total"]
+    assert result.identifier_conflicts == []
+    assert _node(result, f"{src}::amount").name == "Amount"
+
+
+def test_fabric_case_distinct_relations_keep_their_physical_identity():
+    upper = "source.demo.raw.Orders"
+    lower = "source.demo.raw.orders"
+    stage = "model.demo.orders"
+    result = resolve_dbt(
+        {
+            "metadata": {"adapter_type": "fabric"},
+            "sources": {
+                upper: _fabric_source("Orders", ("ID",)),
+                lower: _fabric_source("orders", ("ID",)),
+            },
+            "nodes": {
+                stage: _model(
+                    "orders",
+                    compiled=(
+                        "select a.[ID] as from_upper, b.[ID] as from_lower "
+                        "from [analytics].[dbo].[Orders] as a "
+                        "join [analytics].[dbo].[orders] as b on a.[ID] = b.[ID]"
+                    ),
+                    deps=[upper, lower],
+                ),
+            },
+        },
+        {},
+    )
+    assert _edge_pairs(result, EdgeType.FEEDS) == {
+        (f"{upper}::id", f"{stage}::from_upper"),
+        (f"{lower}::id", f"{stage}::from_lower"),
+    }

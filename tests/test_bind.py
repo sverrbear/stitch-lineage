@@ -329,3 +329,48 @@ def test_excluded_model_still_binds_its_columns():
     assert result.models_bound == 0  # bound, but out of the ratio it was excluded from
     assert result.models_total == 0
     assert result.models_excluded == 1
+
+
+def test_fabric_binding_requires_exact_physical_identifiers():
+    model = make_model(table="Orders", schema="dbo")
+    model.properties["warehouse"] = "fabric"
+    column = make_column(FCT, "ID", column="ID")
+    result = bind(
+        [model, column],
+        [
+            make_field(101, "ID", "Orders", schema="dbo"),
+            make_field(102, "id", "Orders", schema="dbo"),
+            make_field(103, "ID", "orders", schema="dbo"),
+            make_field(104, "ID", "Orders", schema="DBO"),
+            make_field(105, "I_D", "Orders", schema="dbo"),
+        ],
+        MAP,
+    )
+    assert [edge.to for edge in result.edges] == [mb_field_node_id(101)]
+    assert result.edges[0].confidence == Confidence.EXACT
+    assert result.case_mismatch_count == 0
+    assert result.unverified_field_count == 2
+
+
+def test_fabric_binding_distinguishes_case_distinct_relations():
+    upper = make_model(uid="model.demo.Orders", table="Orders", schema="dbo")
+    lower = make_model(uid="model.demo.orders", table="orders", schema="dbo")
+    for model in (upper, lower):
+        model.properties["warehouse"] = "fabric"
+    result = bind(
+        [
+            upper,
+            lower,
+            make_column(upper.node_id, "ID", column="ID"),
+            make_column(lower.node_id, "ID", column="ID"),
+        ],
+        [
+            make_field(101, "ID", "Orders", schema="dbo"),
+            make_field(102, "ID", "orders", schema="dbo"),
+        ],
+        MAP,
+    )
+    assert {(edge.from_, edge.to) for edge in result.edges} == {
+        (column_node_id(upper.node_id, "ID"), mb_field_node_id(101)),
+        (column_node_id(lower.node_id, "ID"), mb_field_node_id(102)),
+    }

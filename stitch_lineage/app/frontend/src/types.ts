@@ -56,6 +56,7 @@ export interface Coverage {
   unbound_models?: string[]
   unresolved_cards?: number[]
   untraced_columns?: string[]
+  identifier_conflicts?: string[]
   dangling_relationships?: string[]
 }
 

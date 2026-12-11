@@ -27,7 +27,8 @@ the default; removing clauses or archiving cards requires explicit opt-in. Nothi
 tool touches Metabase with anything but a GET.
 
 Requires **Python 3.11+**, a dbt project whose artifacts you can generate, and **Metabase 49 or
-newer** (the first release with API keys).
+newer** (the first release with API keys). Snowflake and Microsoft Fabric Warehouse
+(dbt-fabric) are supported SQL lineage targets.
 
 This project is alpha, in active development — the badge above is the released version. Full design in
 [SPEC.md](https://github.com/sverrbear/stitch-lineage/blob/main/SPEC.md) (v0.5); work is tracked as
@@ -337,7 +338,7 @@ counted upstream/downstream controls to reveal more. Metabase field bindings rem
 inside each model and can also be shown as nodes. Impact totals still come from the full graph,
 and grouped edges retain their weakest evidence.
 
-Every node carries the badge of who manages it — dbt on what the pipeline builds, Snowflake on
+Every node carries the badge of who manages it — dbt on what the pipeline builds, Snowflake or Microsoft Fabric on
 the source tables your loaders land, Metabase on the BI side — so a glance separates the columns
 you can rename from the ones that arrive as somebody else's decision. Cards deep-link back into
 Metabase.
@@ -386,6 +387,43 @@ metabase:
 output:
   history_retention: 20
 ```
+
+### Microsoft Fabric Warehouse
+
+Use your existing [dbt-fabric project](https://docs.getdbt.com/docs/core/connect-data-platform/fabric-setup)
+and a Metabase connection to its Fabric SQL endpoint. No Fabric SDK, service principal, or
+additional Stitch setting is needed: `stitch build` reads `metadata.adapter_type: fabric` from
+the manifest and uses the T-SQL parser for compiled dbt models. Native Metabase cards use T-SQL
+when their database reports the `sqlserver` (or `mssql`/`fabric`) engine.
+
+Map the Metabase display name to the warehouse name in the dbt artifacts, just as for Snowflake:
+
+```yaml
+metabase:
+  url: ${STITCH_METABASE_URL}
+  api_key: ${STITCH_METABASE_API_KEY}
+  databases:
+    - metabase_name: "Fabric Analytics"
+      dbt_database: "Sales Warehouse"
+  include_schemas: [dbo, marts]
+```
+
+Run `dbt docs generate` with your existing Fabric target, then `stitch build` (or use `auto_docs`
+above). T-SQL column projections, star expansion, inferred types, and native card lineage follow
+the same partial-resolution rules as Snowflake. The graph marks Fabric sources separately from
+dbt-managed models. Native queries are resolved against the selected Metabase database's synced
+metadata, not across separate warehouse connections. Three-part T-SQL names must identify
+the actual database reported by Metabase (not its display name or the dbt target); unknown
+or foreign warehouse names remain coverage gaps. Fabric identifiers are matched exactly to
+respect the default case-sensitive collation. Case-distinct relation/column names that
+Stitch cannot safely represent with its existing graph IDs are omitted and reported as
+identifier conflicts (`stitch doctor --untraced`) rather than merged. Graph diffs and
+Mend refuse ambiguous snapshots; a case-only column rename is reported as breaking, and
+requires manual repair. Case-insensitive Fabric deployments may leave case-only matches
+unresolved rather than risk incorrect lineage.
+This supports Fabric's [T-SQL Warehouse/SQL analytics endpoint](https://learn.microsoft.com/en-us/fabric/data-warehouse/tsql-surface-area),
+not Power BI semantic-model lineage, Spark notebooks, or direct OneLake inspection.
+An existing Snowflake project requires no changes.
 
 ### `dbt`
 

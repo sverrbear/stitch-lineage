@@ -19,8 +19,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.qualify import qualify as _sqlglot_qualify
 from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.schema import MappingSchema
-
-_DIALECT = "snowflake"
+from sqlglot.tokens import TokenType
 
 # Metabase's template-tag syntax. `{{...}}` and `[[...]]` never nest in a valid card,
 # so a non-greedy single pass over each is the whole grammar.
@@ -75,11 +74,13 @@ class Snippets(NamedTuple):
 class TableIndex(NamedTuple):
     """One Metabase database's tables, indexed the way a SQL identifier arrives.
 
-    by_qualified keys are (schema, table) casefolded; by_name maps a bare table name to
+    by_qualified keys are (schema, table); by_name maps a bare table name to
     every table id carrying it (a native query has no schema context, so a bare name is
     only usable when it is unique); location gives a table id's (schema, name) in
     Metabase's own casing; columns is the {table_id: {column: field_id}} map and
     field_ids its flattened values, for validating a field id a template tag names.
+    T-SQL requires exact identifier spelling by default (Fabric can be case-sensitive).
+    database is the physical database name from connection metadata, not its display name.
     """
 
     by_qualified: dict[tuple[str, str], int]
@@ -87,6 +88,11 @@ class TableIndex(NamedTuple):
     location: dict[int, tuple[str, str]]
     columns: dict[int, dict[str, int]]
     field_ids: set[int]
+    database: str | None = None
+    case_sensitive: bool = False
+
+    def key(self, identifier: str) -> str:
+        return identifier if self.case_sensitive else identifier.casefold()
 
 
 class NativeField(NamedTuple):
@@ -142,6 +148,8 @@ def resolve_native_sql(
     template_tags: dict[str, Any],
     snippets: Snippets,
     index: TableIndex | None,
+    *,
+    dialect: str = "snowflake",
 ) -> NativeResolution:
     """Resolve one native card's SQL to the mb_fields it consumes.
 
@@ -166,9 +174,9 @@ def resolve_native_sql(
         subquery placeholder, so nothing physical is attributed to it here.
 
     Pass 2 -- parse and resolve. Table references are rewritten to the canonical
-    `schema.table` Metabase knows them by (a native query may name a table bare, or
-    fully qualified with the warehouse database, which is not the Metabase display name
-    and is therefore ignored: the card's database id already pins the connection).
+    `schema.table` Metabase knows them by. T-SQL catalog qualifiers must match the
+    physical connection database; a card's database id alone does not rule out a
+    cross-warehouse query. Snowflake retains its historical catalog handling.
     sqlglot then qualifies the query against a schema map built from those tables --
     which is what resolves unqualified columns and expands `select *` -- and every column
     that lands on a physical table becomes that table's field.
@@ -186,16 +194,21 @@ def resolve_native_sql(
     if index is None:
         result.problems.append({"ref": None, "reason": "native card's database is not in scope"})
         return result
+    tsql = dialect == "tsql"
+    if tsql and index.case_sensitive:
+        # Unlike SQL Server's usual defaults, Fabric Warehouse may distinguish
+        # identifiers solely by case. A lowercased AST loses that distinction.
+        dialect = "tsql, normalization_strategy=case_sensitive"
     try:
-        parsed = sqlglot.parse_one(sql, dialect=_DIALECT)
+        parsed = sqlglot.parse_one(sql, dialect=dialect)
     except SqlglotError as exc:
         result.problems.append(
             {"ref": None, "reason": f"native SQL parse failure: {_error_text(exc)}"}
         )
-        result.tables = _tables_by_regex(sql, index)
+        result.tables = _tables_by_tsql_tokens(sql, index) if tsql else _tables_by_regex(sql, index)
         return result
 
-    referenced = _canonicalize_tables(parsed, index, result)
+    referenced = _canonicalize_tables(parsed, index, result, tsql=tsql)
     unknown_table = bool(result.problems)
     result.tables = sorted(f"{schema}.{table}" for schema, table in referenced.values())
     mapping: dict[str, Any] = {}
@@ -206,8 +219,8 @@ def resolve_native_sql(
     try:
         qualified = _sqlglot_qualify(
             parsed,
-            schema=MappingSchema(mapping, dialect=_DIALECT),
-            dialect=_DIALECT,
+            schema=MappingSchema(mapping, dialect=dialect),
+            dialect=dialect,
             validate_qualify_columns=False,
             # a hand-written card outliving a Metabase metadata sync is normal; without
             # this, one column the field map is missing raises and costs the whole card
@@ -225,6 +238,7 @@ def resolve_native_sql(
         index,
         result,
         report_unattributed=not unknown_table and not result.upstream_cards,
+        tsql=tsql,
     )
     # a field can arrive twice (a field filter on a column the SQL also names); the exact
     # ref wins, and sorting keeps the caller's edge order independent of walk order
@@ -338,21 +352,24 @@ def _record_dimension_tag(
 
 
 def _canonicalize_tables(
-    parsed: exp.Expression, index: TableIndex, result: NativeResolution
+    parsed: exp.Expression, index: TableIndex, result: NativeResolution, *, tsql: bool
 ) -> dict[int, tuple[str, str]]:
     """Rewrite every resolvable table reference to `schema.table`, and report the rest.
 
     A native query names tables however the author felt like: bare, schema-qualified, or
-    fully qualified with the warehouse database. The catalog part is dropped rather than
-    checked -- Metabase's display name is not the warehouse database name (that is what
-    the config `databases` map exists for), and the card's own database id has already
-    pinned which connection this is. Rewriting to one canonical depth is what lets the
-    schema map be built at one depth, which is what sqlglot requires.
+    fully qualified with the warehouse database. For T-SQL, only the catalog of the
+    actual connection database is accepted; Snowflake continues dropping the catalog.
+    This keeps the SQLGlot schema map at one depth without conflating Fabric warehouses.
     """
-    cte_names = {cte.alias_or_name.casefold() for cte in parsed.find_all(exp.CTE)}
+    cte_names = {index.key(cte.alias_or_name) for cte in parsed.find_all(exp.CTE)}
     referenced: dict[int, tuple[str, str]] = {}
     for table in parsed.find_all(exp.Table):
-        if not table.name or (not table.db and table.name.casefold() in cte_names):
+        if not table.name or (
+            not table.catalog and not table.db and index.key(table.name) in cte_names
+        ):
+            continue
+        if tsql and (reason := _tsql_catalog_problem(table, index)):
+            result.problems.append({"ref": table.sql(dialect="tsql"), "reason": reason})
             continue
         table_id = _lookup_table(table.db, table.name, index)
         if table_id is None:
@@ -369,11 +386,24 @@ def _canonicalize_tables(
     return referenced
 
 
-def _is_alias_reference(column: exp.Column, outputs: set[str]) -> bool:
+def _tsql_catalog_problem(table: exp.Table | exp.Column, index: TableIndex) -> str | None:
+    """Cross-database/linked-server objects are outside the synced metadata boundary."""
+    if len(table.parts) > (4 if isinstance(table, exp.Column) else 3):
+        return "linked-server reference is outside the Metabase connection"
+    if not table.catalog:
+        return None
+    if index.database is None:
+        return "connection database name is unavailable; cannot verify the SQL catalog"
+    if table.catalog != index.database:
+        return "SQL catalog is outside the Metabase connection database"
+    return None
+
+
+def _is_alias_reference(column: exp.Column, outputs: set[str], index: TableIndex) -> bool:
     """True for a bare column that names one of the query's own outputs from a clause where
     an output alias is legal. In the projection itself an alias is not in scope, so a column
     there that happens to share an output's name is still a column that failed to resolve."""
-    if column.name.casefold() not in outputs:
+    if index.key(column.name) not in outputs:
         return False
     node = column.parent
     while node is not None and not isinstance(node, exp.Select):
@@ -386,8 +416,8 @@ def _is_alias_reference(column: exp.Column, outputs: set[str]) -> bool:
 def _lookup_table(db: str, name: str, index: TableIndex) -> int | None:
     """Table id for a written reference; a bare name only when it is unambiguous."""
     if db:
-        return index.by_qualified.get((db.casefold(), name.casefold()))
-    candidates = index.by_name.get(name.casefold(), [])
+        return index.by_qualified.get((index.key(db), index.key(name)))
+    candidates = index.by_name.get(index.key(name), [])
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -396,6 +426,8 @@ def _collect_columns(
     index: TableIndex,
     result: NativeResolution,
     report_unattributed: bool,
+    *,
+    tsql: bool,
 ) -> None:
     """Every column of the qualified query that lands on a physical table.
 
@@ -416,11 +448,14 @@ def _collect_columns(
     """
     seen: set[int] = set()
     for scope in traverse_scope(qualified):
-        outputs = {name.casefold() for name in scope.expression.named_selects}
+        outputs = {index.key(name) for name in scope.expression.named_selects}
         for column in scope.columns:
+            if tsql and (reason := _tsql_catalog_problem(column, index)):
+                result.problems.append({"ref": column.sql(dialect="tsql"), "reason": reason})
+                continue
             source = scope.sources.get(column.table)
             if not isinstance(source, exp.Table):
-                if column.table or _is_alias_reference(column, outputs):
+                if column.table or _is_alias_reference(column, outputs, index):
                     continue
                 physical = [src for src in scope.sources.values() if isinstance(src, exp.Table)]
                 if len(physical) != 1:
@@ -430,13 +465,26 @@ def _collect_columns(
                         )
                     continue
                 source = physical[0]
-            table_id = index.by_qualified.get((source.db.casefold(), source.name.casefold()))
+            # Rejected cross-warehouse tables were deliberately not canonicalized;
+            # qualification can still leave a column attached to them. Never look
+            # up that source by only its schema/table.
+            if tsql and (source.catalog or len(source.parts) > 2):
+                continue
+            if tsql and column.db and column.db != source.db:
+                result.problems.append(
+                    {
+                        "ref": column.sql(dialect="tsql"),
+                        "reason": "column schema does not match source",
+                    }
+                )
+                continue
+            table_id = index.by_qualified.get((index.key(source.db), index.key(source.name)))
             if table_id is None:
                 continue  # its table was already reported unknown
             # sqlglot upper-cases identifiers for Snowflake, so the AST is no place to read
             # a table's name from -- evidence carries Metabase's own spelling
             schema, table = index.location[table_id]
-            field_id = index.columns.get(table_id, {}).get(column.name.casefold())
+            field_id = index.columns.get(table_id, {}).get(index.key(column.name))
             if field_id is None:
                 result.problems.append(
                     {
@@ -461,6 +509,55 @@ def _tables_by_regex(sql: str, index: TableIndex) -> list[str]:
     for written in _FROM_RE.findall(sql):
         parts = [part.strip() for part in written.split(".")]
         table_id = _lookup_table(parts[-2] if len(parts) > 1 else "", parts[-1], index)
+        if table_id is not None:
+            schema, name = index.location[table_id]
+            tables.add(f"{schema}.{name}")
+    return sorted(tables)
+
+
+def _tables_by_tsql_tokens(sql: str, index: TableIndex) -> list[str]:
+    """Recover complete FROM/JOIN names from a broken T-SQL query, not literals/comments.
+
+    The T-SQL tokenizer understands bracket escapes and dots inside identifiers. Unlike
+    splitting a regex match on dots, it preserves the warehouse qualifier for verification.
+    If lexing itself fails, the prefix is not reliable: report only the parse failure.
+    """
+    try:
+        tokens = sqlglot.tokenize(sql, read="tsql")
+    except SqlglotError:
+        return []
+    names = {TokenType.IDENTIFIER, TokenType.VAR}
+    tables: set[str] = set()
+    # A bare CTE reference is not a physical table. If a WITH is present and
+    # parsing failed, avoid guessing whether bare names are CTEs or relations.
+    has_with = any(token.token_type == TokenType.WITH for token in tokens)
+    for i, token in enumerate(tokens[:-1]):
+        if token.token_type not in (TokenType.FROM, TokenType.JOIN):
+            continue
+        start = i + 1
+        if tokens[start].token_type not in names:
+            continue
+        end = start + 1
+        # Consume the entire dotted name, including omitted schema components;
+        # a truncated prefix of a foreign catalog must not look like a local table.
+        while end < len(tokens) and tokens[end].token_type == TokenType.DOT:
+            end += 1
+            if end < len(tokens) and tokens[end].token_type in names:
+                end += 1
+        if tokens[end - 1].token_type not in names or (
+            end < len(tokens) and tokens[end].token_type == TokenType.L_PAREN
+        ):
+            continue
+        written = sql[tokens[start].start : tokens[end - 1].end + 1]
+        try:
+            table = sqlglot.parse_one(written, into=exp.Table, dialect="tsql")
+        except SqlglotError:
+            continue
+        if not isinstance(table, exp.Table) or _tsql_catalog_problem(table, index):
+            continue
+        if has_with and not table.db:
+            continue
+        table_id = _lookup_table(table.db, table.name, index)
         if table_id is not None:
             schema, name = index.location[table_id]
             tables.add(f"{schema}.{name}")

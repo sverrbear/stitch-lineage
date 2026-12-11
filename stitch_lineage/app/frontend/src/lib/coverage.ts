@@ -57,6 +57,7 @@ export function coverageRows(coverage: Coverage | undefined): CoverageRow[] {
   const cards = (cov.mbql_cards_total ?? 0) + (cov.native_cards_total ?? 0)
 
   const untraced = cov.untraced_columns?.length ?? 0
+  const conflicts = cov.identifier_conflicts?.length ?? 0
   const unbound = cov.unbound_models?.length ?? 0
   const unresolved = cov.unresolved_cards?.length ?? 0
 
@@ -69,9 +70,11 @@ export function coverageRows(coverage: Coverage | undefined): CoverageRow[] {
       label: 'Columns traced',
       value: traced,
       total: columns,
-      gap: untraced,
+      gap: untraced + conflicts,
       list: untraced > 0 ? 'untraced-columns' : null,
-      gapLabel: untraced > 0 ? `${untraced.toLocaleString()} untraced` : null,
+      gapLabel: [untraced > 0 ? `${untraced.toLocaleString()} untraced` : null,
+        conflicts > 0 ? `${conflicts.toLocaleString()} identifier conflict${conflicts === 1 ? '' : 's'} — run stitch doctor --untraced` : null,
+      ].filter(Boolean).join(' · ') || null,
       hint: 'Traced means sqlglot resolved the column back to its upstreams. Untraced columns break lineage chains.',
       // "2,551 traced" reads as one grade of evidence until you learn most of it
       // was matched by name rather than parsed out of the SQL (#119).

@@ -7,7 +7,8 @@ from typing import Any
 
 import sqlglot
 from pydantic import BaseModel, Field
-from sqlglot import exp
+from sqlglot import Dialect, exp
+from sqlglot.dialects.dialect import NormalizationStrategy
 from sqlglot.errors import SqlglotError
 from sqlglot.lineage import lineage as _sqlglot_lineage
 from sqlglot.optimizer.annotate_types import annotate_types as _sqlglot_annotate_types
@@ -23,8 +24,8 @@ from stitch_lineage.graph.schema import (
     NodeType,
     column_node_id,
 )
+from stitch_lineage.resolve.dialects import dbt_dialect
 
-_DIALECT = "snowflake"
 _REF_RE = re.compile(r"ref\(\s*(?:['\"][^'\"]+['\"]\s*,\s*)?['\"]([^'\"]+)['\"]")
 _FK_EXPRESSION_RE = re.compile(r"^\s*(?P<target>[^()]+?)\s*\(\s*(?P<column>[^()]+?)\s*\)\s*$")
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
@@ -168,6 +169,7 @@ class DbtResolution(BaseModel):
     models_uncompiled: int = 0
     untraced_columns: list[str] = Field(default_factory=list)
     dangling_relationships: list[str] = Field(default_factory=list)
+    identifier_conflicts: list[str] = Field(default_factory=list)
 
 
 _DEFAULT_FK_META_KEYS = ("metabase.fk_target_table", "metabase.fk_target_field")
@@ -225,7 +227,7 @@ def resolve_dbt(
         graph, so those dependencies carry no edge and are counted in
         seed_snapshot_dependencies instead of vanishing silently.
       * `feeds` edges (upstream column -> downstream column) via sqlglot.lineage over
-        each model's compiled_code, dialect="snowflake", schema-qualified from the
+        each model's compiled_code, in the manifest adapter's dialect, schema-qualified from the
         catalog, falling back to manifest columns for relations the catalog is missing
         (a dev catalog only holds what that developer built). Plain projections/renames
         -> confidence exact; expressions -> parsed (one edge per input column);
@@ -264,15 +266,34 @@ def resolve_dbt(
     }
     sources = dict(manifest.get("sources") or {})
 
-    catalog_specs = _catalog_column_specs(models, sources, catalog)
-    mapping, manifest_sourced = _sqlglot_schema(models, sources, catalog_specs, catalog)
+    dialect = dbt_dialect(manifest)
+    case_sensitive = dialect == "tsql"
+    catalog_specs = _catalog_column_specs(models, sources, catalog, case_sensitive)
+    mapping, manifest_sourced = _sqlglot_schema(
+        models, sources, catalog_specs, catalog, case_sensitive
+    )
     # built once and then updated in place as model column sets resolve: sqlglot would
     # otherwise re-normalize every relation on every lineage call
-    schema_mapping = MappingSchema(mapping, dialect=_DIALECT)
+    parser = f"{dialect}, normalization_strategy=case_sensitive" if case_sensitive else dialect
+    schema_mapping = MappingSchema(mapping, dialect=Dialect.get_or_raise(parser))
     column_specs, inferred_by_uid = _column_specs(
         models, sources, catalog, catalog_specs, schema_mapping, infer_types
     )
     entity_nodes = _entity_nodes(models, sources)
+    identifier_conflicts: list[str] = []
+    if case_sensitive:
+        # Existing graph IDs are case-folded. Do not publish an endpoint that
+        # would conflate distinct Fabric physical columns. SQLGlot still gets
+        # the complete case-sensitive schema above, including for star expansion.
+        owners = {node.node_id: node for node in entity_nodes}
+        for uid, specs in column_specs.items():
+            conflicts = _case_collisions(specs)
+            if conflicts:
+                owners[uid].properties["identifier_conflicts"] = conflicts
+                for names in conflicts:
+                    identifier_conflicts.append(f"{uid}: {', '.join(names)}")
+                    for name in names:
+                        specs.pop(name, None)
     references, seed_snapshot_deps = _references_edges(models, sources, manifest_nodes)
     # before the column nodes: trace_status is "did a feeds edge reach this column",
     # which is not knowable until the whole sqlglot pass has run
@@ -283,8 +304,17 @@ def resolve_dbt(
     column_nodes = _column_nodes(
         models, sources, column_specs, _catalogued_relations(catalog), traces, fed
     )
+    # Source badges and BI binders identify Fabric independently of displayed casing.
+    if case_sensitive:
+        for node in entity_nodes + column_nodes:
+            node.properties["warehouse"] = "fabric"
     relates, dangling = _relates_to_edges(
-        manifest_nodes, models, column_specs, tuple(fk_meta_keys), cardinality_meta_key
+        manifest_nodes,
+        models,
+        column_specs,
+        tuple(fk_meta_keys),
+        cardinality_meta_key,
+        case_sensitive=case_sensitive,
     )
 
     model_column_ids = {
@@ -316,6 +346,7 @@ def resolve_dbt(
         models_uncompiled=models_uncompiled,
         untraced_columns=sorted(model_column_ids - fed),
         dangling_relationships=dangling,
+        identifier_conflicts=sorted(identifier_conflicts),
     )
 
 
@@ -405,12 +436,31 @@ def _entity_nodes(models: dict[str, Any], sources: dict[str, Any]) -> list[Node]
     return nodes
 
 
-def _catalog_columns(catalog: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
-    """Per entity uid: {lowercased column name: catalog column dict}."""
+def _identifier_key(value: str | None, case_sensitive: bool) -> str:
+    """Preserve Fabric's physical identifier spelling; Snowflake keeps legacy folding."""
+    return (value or "") if case_sensitive else (value or "").lower()
+
+
+def _case_sensitive(dialect: Dialect) -> bool:
+    return dialect.normalization_strategy == NormalizationStrategy.CASE_SENSITIVE
+
+
+def _case_collisions(specs: dict[str, dict[str, Any]]) -> list[list[str]]:
+    """Distinct resolved names that cannot coexist under the graph's lowercase ID contract."""
+    groups: dict[str, list[str]] = {}
+    for name in specs:
+        groups.setdefault(name.lower(), []).append(name)
+    return [sorted(names) for _, names in sorted(groups.items()) if len(names) > 1]
+
+
+def _catalog_columns(
+    catalog: dict[str, Any], case_sensitive: bool = False
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Per entity uid: {identifier key: catalog column dict}."""
     catalog_entries = {**(catalog.get("nodes") or {}), **(catalog.get("sources") or {})}
     return {
         uid: {
-            str(column.get("name") or key).lower(): column
+            _identifier_key(str(column.get("name") or key), case_sensitive): column
             for key, column in (entry.get("columns") or {}).items()
         }
         for uid, entry in catalog_entries.items()
@@ -460,20 +510,23 @@ def _projected_columns(
 
     qualify normalizes identifiers for the dialect, so on Snowflake every returned name
     is upper-cased regardless of how the model spells it -- useless as a display casing.
-    The second element is therefore read off the *unnormalized* parse: the project's own
+    Fabric is instead parsed with case-sensitive identifiers. The second element is
+    read off the *unnormalized* parse: the project's own
     spelling of the outputs it names explicitly (a star's outputs are not in there).
     """
     if not compiled.strip():
         return None
     try:
-        parsed = sqlglot.parse_one(compiled, dialect=_DIALECT)
+        parsed = sqlglot.parse_one(compiled, dialect=schema_mapping.dialect)
+        case_sensitive = _case_sensitive(schema_mapping.dialect)
         if not isinstance(parsed, exp.Query):
             return None
-        spelled = _sql_output_spellings(parsed)
+        spelled = _sql_output_spellings(parsed, case_sensitive)
+        quoted = _quoted_output_names(parsed, case_sensitive=case_sensitive)
         qualified = _sqlglot_qualify(
             parsed,
             schema=schema_mapping,
-            dialect=_DIALECT,
+            dialect=schema_mapping.dialect,
             validate_qualify_columns=False,
             identify=False,
         )
@@ -481,16 +534,50 @@ def _projected_columns(
         inferred = _inferred_types(qualified, schema_mapping) if infer_types else {}
     except SqlglotError:
         return None
-    if not names or not all(_is_usable_output_name(name) for name in names):
+    # Bracket-quoted Fabric identifiers may contain spaces or punctuation. Only
+    # accept nonstandard names when the AST actually identifies a named column or
+    # alias, not an unnamed literal/expression for which sqlglot invented a name.
+    named: set[str] = set()
+    if schema_mapping.dialect == Dialect.get_or_raise("tsql"):
+        named = quoted | _quoted_output_names(
+            qualified, columns_only=True, case_sensitive=case_sensitive
+        )
+    if not names or not all(
+        _is_usable_output_name(name) or _identifier_key(name, case_sensitive) in named
+        for name in names
+    ):
         return None
     deduped: dict[str, str] = {}
     for name in names:
-        deduped.setdefault(name.lower(), name)
+        deduped.setdefault(_identifier_key(name, case_sensitive), name)
     return list(deduped.values()), spelled, inferred
 
 
+def _quoted_output_names(
+    parsed: exp.Expression, *, columns_only: bool = False, case_sensitive: bool = False
+) -> set[str]:
+    select = parsed if isinstance(parsed, exp.Select) else parsed.find(exp.Select)
+    if select is None:
+        return set()
+    names = set()
+    for projection in select.expressions:
+        if columns_only and not isinstance(projection.unalias(), exp.Column):
+            continue
+        identifier = (
+            projection.args.get("alias") if isinstance(projection, exp.Alias) else projection.this
+        )
+        if (
+            isinstance(identifier, exp.Identifier)
+            and identifier.quoted
+            and _is_real_column(identifier.name)
+            and not _GENERATED_ALIAS_RE.match(identifier.name)
+        ):
+            names.add(_identifier_key(identifier.name, case_sensitive))
+    return names
+
+
 def _inferred_types(qualified: exp.Expression, schema_mapping: MappingSchema) -> dict[str, str]:
-    """{lowercased output name: inferred type} from sqlglot's annotate_types.
+    """{identifier-keyed output name: inferred type} from sqlglot's annotate_types.
 
     Runs on the already-qualified expression -- annotation needs columns resolved to
     their relations to reach the schema map at all. Types sqlglot could not work out
@@ -502,7 +589,9 @@ def _inferred_types(qualified: exp.Expression, schema_mapping: MappingSchema) ->
     which is why this source ranks last and is labelled `inferred` in the app.
     """
     try:
-        annotated = _sqlglot_annotate_types(qualified, schema=schema_mapping, dialect=_DIALECT)
+        annotated = _sqlglot_annotate_types(
+            qualified, schema=schema_mapping, dialect=schema_mapping.dialect
+        )
     except SqlglotError:
         return {}
     select = annotated if isinstance(annotated, exp.Select) else annotated.find(exp.Select)
@@ -517,14 +606,19 @@ def _inferred_types(qualified: exp.Expression, schema_mapping: MappingSchema) ->
         if data_type.this in (exp.DataType.Type.UNKNOWN, exp.DataType.Type.NULL):
             continue
         try:
-            types.setdefault(name.lower(), data_type.sql(dialect=_DIALECT))
+            types.setdefault(
+                _identifier_key(name, _case_sensitive(schema_mapping.dialect)),
+                data_type.sql(dialect=schema_mapping.dialect),
+            )
         except SqlglotError:
             continue
     return types
 
 
-def _output_projections(parsed: exp.Expression) -> dict[str, exp.Expression]:
-    """{lowercased output name: its projection expression}, explicit outputs only.
+def _output_projections(
+    parsed: exp.Expression, case_sensitive: bool = False
+) -> dict[str, exp.Expression]:
+    """{identifier-keyed output name: its projection expression}, explicit outputs only.
 
     The defining projection is what #148 renders and what #147's taxonomy is read
     against, so it is taken from the *unnormalized* parse for the same reason the
@@ -539,18 +633,19 @@ def _output_projections(parsed: exp.Expression) -> dict[str, exp.Expression]:
     for projection in select.expressions:
         name = projection.alias_or_name
         if _is_real_column(name):
-            projections.setdefault(name.lower(), projection)
+            projections.setdefault(_identifier_key(name, case_sensitive), projection)
     return projections
 
 
-def _sql_output_spellings(parsed: exp.Expression) -> dict[str, str]:
-    """{lowercased output name: the spelling the compiled SQL uses}, explicit outputs only."""
+def _sql_output_spellings(parsed: exp.Expression, case_sensitive: bool = False) -> dict[str, str]:
+    """{identifier-keyed output name: the spelling the compiled SQL uses}, explicit outputs only."""
     return {
-        lower: projection.alias_or_name for lower, projection in _output_projections(parsed).items()
+        lower: projection.alias_or_name
+        for lower, projection in _output_projections(parsed, case_sensitive).items()
     }
 
 
-def _star_projection_sql(parsed: exp.Expression) -> str:
+def _star_projection_sql(parsed: exp.Expression, dialect: Dialect) -> str:
     """The first star projection as written (`o.*`, `*`), or "*" if none is found."""
     select = parsed if isinstance(parsed, exp.Select) else parsed.find(exp.Select)
     if select is not None:
@@ -558,7 +653,7 @@ def _star_projection_sql(parsed: exp.Expression) -> str:
             if isinstance(projection, exp.Star) or (
                 isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star)
             ):
-                return projection.sql(dialect=_DIALECT)
+                return projection.sql(dialect=dialect)
     return "*"
 
 
@@ -597,6 +692,7 @@ def _merge_column_specs(
     manifest_columns: dict[str, dict[str, Any]],
     catalog_columns: dict[str, dict[str, Any]],
     upstream_names: dict[str, str],
+    case_sensitive: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Projection order first, then schema.yml columns the projection does not name.
 
@@ -616,7 +712,7 @@ def _merge_column_specs(
         *projected,
         *(column.get("name") or key for key, column in manifest_columns.items()),
     ]:
-        lower = str(name).lower()
+        lower = _identifier_key(str(name), case_sensitive)
         if lower in specs:
             continue
         catalog_column = catalog_columns.get(lower) or {}
@@ -628,7 +724,11 @@ def _merge_column_specs(
                 or manifest_column.get("name")
                 # the parser's own output is dialect-normalized too, so it gets the
                 # same treatment as the catalog's -- neither is an authored spelling
-                or _dbt_spelling(warehouse_name or str(name))
+                or (
+                    (warehouse_name or str(name))
+                    if case_sensitive
+                    else _dbt_spelling(warehouse_name or str(name))
+                )
             ),
             "warehouse_name": warehouse_name,
             "data_type": catalog_column.get("type") or manifest_column.get("data_type"),
@@ -640,7 +740,7 @@ def _merge_column_specs(
 def _upstream_names(
     model: dict[str, Any], specs: dict[str, dict[str, dict[str, Any]]]
 ) -> dict[str, str]:
-    """{lowercased column name: dbt-side spelling} across the model's resolved parents.
+    """{identifier key: dbt-side spelling} across the model's resolved parents.
 
     Models resolve in dependency order, so a `select *` can inherit the spelling its
     upstream settled on instead of falling back to the warehouse's. First parent that
@@ -661,7 +761,7 @@ def _column_specs(
     schema_mapping: MappingSchema,
     infer_types: bool = False,
 ) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, str]]]:
-    """Per entity: {lowercased column name: {name, warehouse_name, data_type, description}}.
+    """Per entity: {identifier key: {name, warehouse_name, data_type, description}}.
 
     Second element is the per-model inferred types ({uid: {lowercased name: type}}),
     empty unless infer_types is on -- candidates for the waterfall, never applied here.
@@ -673,7 +773,8 @@ def _column_specs(
     rather than the ones the warehouse still has -- otherwise a removal one hop up
     would reappear downstream and feed an edge from a column node that is gone.
     """
-    catalog_columns = _catalog_columns(catalog)
+    case_sensitive = _case_sensitive(schema_mapping.dialect)
+    catalog_columns = _catalog_columns(catalog, case_sensitive)
     specs = {uid: catalog_specs.get(uid, {}) for uid in sources}
     inferred_by_uid: dict[str, dict[str, str]] = {}
     for uid in _model_order(models):
@@ -686,7 +787,8 @@ def _column_specs(
         if inferred:
             inferred_by_uid[uid] = inferred
         manifest_columns = {
-            str(name).lower(): column for name, column in (model.get("columns") or {}).items()
+            _identifier_key(str(column.get("name") or name), case_sensitive): column
+            for name, column in (model.get("columns") or {}).items()
         }
         specs[uid] = _merge_column_specs(
             projected,
@@ -694,6 +796,7 @@ def _column_specs(
             manifest_columns,
             catalog_columns.get(uid, {}),
             _upstream_names(model, specs),
+            case_sensitive,
         )
         _update_relation(schema_mapping, model, specs[uid])
     return specs, inferred_by_uid
@@ -720,16 +823,26 @@ def _update_relation(
         return
     try:
         schema_mapping.add_table(
-            ".".join(str(part) for part in parts), columns, dialect=_DIALECT, match_depth=False
+            exp.Table(
+                this=exp.to_identifier(parts[-1]),
+                db=exp.to_identifier(parts[-2]),
+                catalog=exp.to_identifier(parts[0]) if len(parts) == 3 else None,
+            ),
+            columns,
+            dialect=schema_mapping.dialect,
+            match_depth=False,
         )
     except SqlglotError:
         return
 
 
 def _catalog_column_specs(
-    models: dict[str, Any], sources: dict[str, Any], catalog: dict[str, Any]
+    models: dict[str, Any],
+    sources: dict[str, Any],
+    catalog: dict[str, Any],
+    case_sensitive: bool = False,
 ) -> dict[str, dict[str, dict[str, Any]]]:
-    """Per entity: {lowercased column name: {name, warehouse_name, data_type, description}}.
+    """Per entity: {identifier key: {name, warehouse_name, data_type, description}}.
 
     Catalog is authoritative (column set + data_type) when the entity is present;
     manifest columns fill descriptions and act as full fallback otherwise. This is the
@@ -746,16 +859,19 @@ def _catalog_column_specs(
     specs: dict[str, dict[str, dict[str, Any]]] = {}
     for uid, entity in {**models, **sources}.items():
         manifest_columns = {
-            str(name).lower(): column for name, column in (entity.get("columns") or {}).items()
+            _identifier_key(str(column.get("name") or name), case_sensitive): column
+            for name, column in (entity.get("columns") or {}).items()
         }
         entity_specs: dict[str, dict[str, Any]] = {}
         catalog_entry = catalog_entries.get(uid)
         if catalog_entry:
             for key, column in (catalog_entry.get("columns") or {}).items():
                 display = column.get("name") or str(key)
-                manifest_column = manifest_columns.get(display.lower(), {})
-                entity_specs[display.lower()] = {
-                    "name": manifest_column.get("name") or _dbt_spelling(display),
+                key = _identifier_key(display, case_sensitive)
+                manifest_column = manifest_columns.get(key, {})
+                entity_specs[key] = {
+                    "name": manifest_column.get("name")
+                    or (display if case_sensitive else _dbt_spelling(display)),
                     "warehouse_name": display,
                     "data_type": column.get("type"),
                     "description": manifest_column.get("description") or None,
@@ -894,6 +1010,7 @@ def _sqlglot_schema(
     sources: dict[str, Any],
     catalog_specs: dict[str, dict[str, dict[str, Any]]],
     catalog: dict[str, Any],
+    case_sensitive: bool = False,
 ) -> tuple[dict[str, Any], set[str]]:
     """Seed sqlglot schema mapping, plus the uids whose entry came from manifest columns.
 
@@ -907,7 +1024,7 @@ def _sqlglot_schema(
     from the catalog therefore fall back to their manifest (schema.yml) columns: types
     are unknown there, but lineage resolves on names alone.
 
-    Relation keys are compared case-insensitively across the two passes: catalog
+    On Snowflake, relation keys are compared case-insensitively across the two passes: catalog
     metadata carries warehouse casing (SMITTEN_PROD.SEEDS.USER_MASTER_ID) and the
     manifest project casing, and sqlglot merges the two spellings into one relation --
     so a stale schema.yml would otherwise graft phantom columns onto a built table.
@@ -924,7 +1041,7 @@ def _sqlglot_schema(
         )
         if not schema or not table:
             continue
-        claimed.add((str(database or "").lower(), schema.lower(), table.lower()))
+        claimed.add(_relation_key(database, schema, table, case_sensitive))
         _add_relation(
             mapping,
             database,
@@ -950,7 +1067,7 @@ def _sqlglot_schema(
         }
         if not schema or not table or not columns:
             continue
-        key = (str(database or "").lower(), schema.lower(), table.lower())
+        key = _relation_key(database, schema, table, case_sensitive)
         if key in claimed:
             continue
         claimed.add(key)
@@ -959,15 +1076,21 @@ def _sqlglot_schema(
     return mapping, manifest_sourced
 
 
-def _relation_map(models: dict[str, Any], sources: dict[str, Any]) -> dict[tuple, str]:
+def _relation_key(
+    database: str | None, schema: str | None, table: str | None, case_sensitive: bool
+) -> tuple[str, str, str]:
+    return tuple(_identifier_key(value, case_sensitive) for value in (database, schema, table))
+
+
+def _relation_map(
+    models: dict[str, Any], sources: dict[str, Any], case_sensitive: bool = False
+) -> dict[tuple, str]:
     mapping: dict[tuple, str] = {}
     for uid, entity in {**models, **sources}.items():
         if uid in models and _is_ephemeral(entity):
             continue
-        key = (
-            str(entity.get("database") or "").lower(),
-            str(entity.get("schema") or "").lower(),
-            _physical_table(entity).lower(),
+        key = _relation_key(
+            entity.get("database"), entity.get("schema"), _physical_table(entity), case_sensitive
         )
         mapping[key] = uid
     return mapping
@@ -1008,6 +1131,7 @@ def _leaf_columns(
     root,
     relation_map: dict[tuple, str],
     column_specs: dict[str, dict[str, dict[str, Any]]],
+    case_sensitive: bool = False,
 ) -> tuple[list[tuple[str, str]], bool]:
     """Known column endpoints, plus whether any unknown endpoints were discarded."""
     leaves = []
@@ -1021,11 +1145,13 @@ def _leaf_columns(
         if not isinstance(node.source, exp.Table):
             continue
         table = node.source
-        key = (table.catalog.lower(), table.db.lower(), table.name.lower())
+        key = _relation_key(table.catalog, table.db, table.name, case_sensitive)
         upstream_uid = relation_map.get(key)
         if upstream_uid is None:
+            if case_sensitive:
+                missing_columns = True
             continue
-        column = node.name.rpartition(".")[2]
+        column = exp.to_column(node.name).name
         # sqlglot emits a leaf literally named "*" when a `select *` branch reads a
         # table absent from the catalog schema -- a phantom "{uid}::*" endpoint, not
         # a real column. Skip it; the downstream column goes untraced instead.
@@ -1033,25 +1159,27 @@ def _leaf_columns(
             continue
         # sqlglot may qualify a column against a table with no known schema. That
         # locates the SQL reference, but does not establish a graph column endpoint.
-        if column.lower() not in column_specs.get(upstream_uid, {}):
+        if _identifier_key(column, case_sensitive) not in column_specs.get(upstream_uid, {}):
             missing_columns = True
             continue
         leaves.append((upstream_uid, column))
     return leaves, missing_columns
 
 
-def _foreign_relations(parsed: exp.Expression, relation_map: dict[tuple, str]) -> bool:
+def _foreign_relations(
+    parsed: exp.Expression, relation_map: dict[tuple, str], case_sensitive: bool = False
+) -> bool:
     """Does this query read a schema-qualified relation dbt does not own?
 
     CTEs and bare table names are not counted: the first are internal to the query
     and the second cannot be matched against a (database, schema, table) key with any
     confidence. Only a relation the SQL names in full and the project does not have.
     """
-    ctes = {cte.alias_or_name.lower() for cte in parsed.find_all(exp.CTE)}
+    ctes = {_identifier_key(cte.alias_or_name, case_sensitive) for cte in parsed.find_all(exp.CTE)}
     for table in parsed.find_all(exp.Table):
-        if not table.db or table.name.lower() in ctes:
+        if not table.db or _identifier_key(table.name, case_sensitive) in ctes:
             continue
-        key = (table.catalog.lower(), table.db.lower(), table.name.lower())
+        key = _relation_key(table.catalog, table.db, table.name, case_sensitive)
         if key not in relation_map:
             return True
     return False
@@ -1062,6 +1190,7 @@ def _no_leaf_reason(
     relation_map: dict[tuple, str],
     foreign_relations: bool,
     column_specs: dict[str, dict[str, dict[str, Any]]],
+    case_sensitive: bool = False,
 ) -> TraceReason:
     """Why a lineage walk that succeeded still reached no upstream column.
 
@@ -1091,14 +1220,14 @@ def _no_leaf_reason(
             saw_missing_schema = True
         elif isinstance(node.source, exp.Table):
             table = node.source
-            key = (table.catalog.lower(), table.db.lower(), table.name.lower())
+            key = _relation_key(table.catalog, table.db, table.name, case_sensitive)
             upstream_uid = relation_map.get(key)
-            column = node.name.rpartition(".")[2]
+            column = exp.to_column(node.name).name
             if upstream_uid is None:
                 saw_foreign_table = True
             elif not _is_real_column(column):
                 saw_star = True
-            elif column.lower() not in column_specs.get(upstream_uid, {}):
+            elif _identifier_key(column, case_sensitive) not in column_specs.get(upstream_uid, {}):
                 saw_missing_schema = True
     if saw_star:
         return TraceReason.STAR_NOT_EXPANDABLE
@@ -1127,7 +1256,8 @@ def _column_display_name(
     sqlglot hands back dialect-normalized leaf names (SCREAMING_CASE on Snowflake),
     which is not how anyone refers to the column; the upstream's own resolved spec is.
     """
-    spec = column_specs.get(uid, {}).get(leaf_column.lower())
+    specs = column_specs.get(uid, {})
+    spec = specs.get(leaf_column) or specs.get(leaf_column.lower())
     return spec["name"] if spec else leaf_column.lower()
 
 
@@ -1152,6 +1282,7 @@ def _defined_as(
     models: dict[str, Any],
     sources: dict[str, Any],
     column_specs: dict[str, dict[str, dict[str, Any]]],
+    dialect: Dialect,
 ) -> tuple[DefinedAs | None, tuple[str, str] | None]:
     """(the column's defining projection, the single upstream column it reads).
 
@@ -1195,13 +1326,13 @@ def _defined_as(
         return (
             DefinedAs(
                 kind="passthrough",
-                sql=_truncate_sql(inner.sql(dialect=_DIALECT)),
+                sql=_truncate_sql(inner.sql(dialect=dialect)),
                 upstream=upstream,
             ),
             ref,
         )
     # an expression is its own origin, so it needs no link even when it reads one column
-    return DefinedAs(kind="expression", sql=_truncate_sql(inner.sql(dialect=_DIALECT))), None
+    return DefinedAs(kind="expression", sql=_truncate_sql(inner.sql(dialect=dialect))), None
 
 
 def _column_origin(
@@ -1289,7 +1420,8 @@ def _feeds_edges(
     (#148). Keyed by column node id, model columns only -- a source column is a
     lineage root with no SQL behind it.
     """
-    relation_map = _relation_map(models, sources)
+    case_sensitive = _case_sensitive(schema_mapping.dialect)
+    relation_map = _relation_map(models, sources, case_sensitive)
     edges: list[Edge] = []
     traces: dict[str, ColumnTrace] = {}
 
@@ -1336,14 +1468,15 @@ def _model_feeds_edges(
     if not compiled:
         return [], all_untraced(TraceReason.NO_COMPILED_CODE)
     try:
-        parsed = sqlglot.parse_one(compiled, dialect=_DIALECT)
+        parsed = sqlglot.parse_one(compiled, dialect=schema_mapping.dialect)
     except SqlglotError:
         return [], all_untraced(TraceReason.UNPARSEABLE_SQL)
     has_star = _has_projection_star(parsed)
-    projections = _output_projections(parsed)
+    case_sensitive = _case_sensitive(schema_mapping.dialect)
+    projections = _output_projections(parsed, case_sensitive)
     explicit_outputs = set(projections)
-    star_sql = _star_projection_sql(parsed) if has_star else "*"
-    foreign_relations = _foreign_relations(parsed, relation_map)
+    star_sql = _star_projection_sql(parsed, schema_mapping.dialect) if has_star else "*"
+    foreign_relations = _foreign_relations(parsed, relation_map, case_sensitive)
     deps = [
         dep
         for dep in dict.fromkeys((model.get("depends_on") or {}).get("nodes") or [])
@@ -1356,11 +1489,13 @@ def _model_feeds_edges(
         target_id = column_node_id(uid, spec["name"])
         try:
             root = _sqlglot_lineage(
-                spec["name"], parsed.copy(), schema=schema_mapping, dialect=_DIALECT
+                spec["name"], parsed.copy(), schema=schema_mapping, dialect=schema_mapping.dialect
             )
         except SqlglotError:
             fallback = (
-                _star_fallback_edges(lower, target_id, deps, column_specs) if has_star else []
+                _star_fallback_edges(lower, target_id, deps, column_specs)
+                if has_star and not case_sensitive
+                else []
             )
             edges.extend(fallback)
             # An output the query names and sqlglot still cannot walk is a parser
@@ -1369,7 +1504,15 @@ def _model_feeds_edges(
             # schema.yml claim about a column the SQL never projects.
             traces[target_id] = ColumnTrace(
                 defined_as=_defined_as(
-                    lower, projections, star_sql, has_star, [], models, sources, column_specs
+                    lower,
+                    projections,
+                    star_sql,
+                    has_star,
+                    [],
+                    models,
+                    sources,
+                    column_specs,
+                    schema_mapping.dialect,
                 )[0],
                 reason=None
                 if fallback
@@ -1384,24 +1527,34 @@ def _model_feeds_edges(
                 ),
             )
             continue
-        leaves, missing_columns = _leaf_columns(root, relation_map, column_specs)
+        leaves, missing_columns = _leaf_columns(root, relation_map, column_specs, case_sensitive)
         # Keep the known feeds edges, but dropping an unknown UNION input must not
         # turn the remaining input into a claimed sole upstream or definition origin.
         definition_leaves = [] if missing_columns else leaves
         defined_as, upstream_ref = _defined_as(
-            lower, projections, star_sql, has_star, definition_leaves, models, sources, column_specs
+            lower,
+            projections,
+            star_sql,
+            has_star,
+            definition_leaves,
+            models,
+            sources,
+            column_specs,
+            schema_mapping.dialect,
         )
         if not leaves:
             traces[target_id] = ColumnTrace(
                 defined_as=defined_as,
-                reason=_no_leaf_reason(root, relation_map, foreign_relations, column_specs),
+                reason=_no_leaf_reason(
+                    root, relation_map, foreign_relations, column_specs, case_sensitive
+                ),
             )
             continue
         traces[target_id] = ColumnTrace(defined_as=defined_as, upstream_ref=upstream_ref)
         confidence = Confidence.EXACT if _is_plain_projection(root) else Confidence.PARSED
         evidence = {
             "source": "sqlglot.lineage",
-            "sql": root.expression.sql(dialect=_DIALECT),
+            "sql": root.expression.sql(dialect=schema_mapping.dialect),
         }
         star_expanded = has_star and lower not in explicit_outputs
         for upstream_uid, leaf_column in dict.fromkeys(leaves):
@@ -1447,22 +1600,25 @@ def _star_fallback_edges(
     return edges
 
 
-def _make_target_resolver(models: dict[str, Any]):
+def _make_target_resolver(models: dict[str, Any], case_sensitive: bool = False):
     def resolve(target_raw: str) -> tuple[str | None, str | None]:
         parts = [part for part in str(target_raw).strip().split(".") if part]
         if not parts:
             return None, "empty target"
-        name = parts[-1].lower()
-        schema = parts[-2].lower() if len(parts) >= 2 else None
+        name = _identifier_key(parts[-1], case_sensitive)
+        schema = _identifier_key(parts[-2], case_sensitive) if len(parts) >= 2 else None
         matches = [
             uid
             for uid, model in models.items()
             if name
             in {
-                str(model.get("name") or "").lower(),
-                str(model.get("alias") or model.get("name") or "").lower(),
+                _identifier_key(str(model.get("name") or ""), case_sensitive),
+                _identifier_key(str(model.get("alias") or model.get("name") or ""), case_sensitive),
             }
-            and (schema is None or str(model.get("schema") or "").lower() == schema)
+            and (
+                schema is None
+                or _identifier_key(str(model.get("schema") or ""), case_sensitive) == schema
+            )
         ]
         if not matches:
             return None, "target model not found"
@@ -1474,9 +1630,9 @@ def _make_target_resolver(models: dict[str, Any]):
 
 
 def _relationship_tests(
-    manifest_nodes: dict[str, Any], models: dict[str, Any]
+    manifest_nodes: dict[str, Any], models: dict[str, Any], case_sensitive: bool = False
 ) -> list[dict[str, Any]]:
-    resolve_target = _make_target_resolver(models)
+    resolve_target = _make_target_resolver(models, case_sensitive)
     tests = []
     for uid, node in manifest_nodes.items():
         if node.get("resource_type") != "test":
@@ -1504,9 +1660,9 @@ def _relationship_tests(
                 {
                     "test_id": uid,
                     "fk_uid": fk_uid,
-                    "fk_column": str(fk_column).lower(),
+                    "fk_column": _identifier_key(str(fk_column), case_sensitive),
                     "to_uid": to_uid,
-                    "to_column": str(to_column).lower(),
+                    "to_column": _identifier_key(str(to_column), case_sensitive),
                 }
             )
     return tests
@@ -1518,9 +1674,11 @@ def _relates_to_edges(
     column_specs: dict[str, dict[str, dict[str, Any]]],
     fk_meta_keys: tuple[str, str] = _DEFAULT_FK_META_KEYS,
     cardinality_meta_key: str = _DEFAULT_CARDINALITY_META_KEY,
+    *,
+    case_sensitive: bool = False,
 ) -> tuple[list[Edge], list[str]]:
-    resolve_target = _make_target_resolver(models)
-    tests = _relationship_tests(manifest_nodes, models)
+    resolve_target = _make_target_resolver(models, case_sensitive)
+    tests = _relationship_tests(manifest_nodes, models, case_sensitive)
     test_lookup = {
         (test["fk_uid"], test["fk_column"], test["to_uid"], test["to_column"]): test["test_id"]
         for test in tests
@@ -1532,7 +1690,12 @@ def _relates_to_edges(
     def add_column_edge(
         from_uid: str, from_column: str, to_uid: str, to_column: str, evidence: dict[str, Any]
     ) -> None:
-        key = (from_uid, from_column.lower(), to_uid, to_column.lower())
+        key = (
+            from_uid,
+            _identifier_key(from_column, case_sensitive),
+            to_uid,
+            _identifier_key(to_column, case_sensitive),
+        )
         from_id = column_node_id(from_uid, from_column)
         to_id = column_node_id(to_uid, to_column)
         confidence = Confidence.DECLARED
@@ -1558,14 +1721,14 @@ def _relates_to_edges(
     ) -> None:
         model_name = models[from_uid].get("name") or from_uid
         label = f"{model_name}.{from_column} -> {target_raw}.{to_column}"
-        if from_column.lower() not in column_specs.get(from_uid, {}):
+        if _identifier_key(from_column, case_sensitive) not in column_specs.get(from_uid, {}):
             dangling.append(f"{label}: source column not found")
             return
         to_uid, error = resolve_target(target_raw)
         if to_uid is None:
             dangling.append(f"{label}: {error}")
             return
-        if to_column.lower() not in column_specs.get(to_uid, {}):
+        if _identifier_key(to_column, case_sensitive) not in column_specs.get(to_uid, {}):
             dangling.append(f"{label}: target column not found")
             return
         add_column_edge(from_uid, from_column, to_uid, to_column, evidence)

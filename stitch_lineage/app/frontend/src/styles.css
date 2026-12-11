@@ -29,6 +29,7 @@
      where a source landed, Metabase reads the result. */
   --dbt: #ff694b;
   --snowflake: #29b5e8;
+  --fabric: #0f9d77;
   --metabase: #509ee3;
   --edge: #c8c8ca;
   --edge-strong: #4a4e56;
@@ -2257,6 +2258,10 @@ kbd {
 
 .flow-node.system-snowflake {
   border-left: 3px solid var(--snowflake);
+}
+
+.flow-node.system-fabric {
+  border-left: 3px solid var(--fabric);
 }
 
 .flow-node.system-metabase {

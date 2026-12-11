@@ -18,6 +18,7 @@ from stitch_lineage.graph.schema import (
     mb_field_node_id,
 )
 from stitch_lineage.payloads import MetabasePayload
+from stitch_lineage.resolve.dialects import metabase_dialect
 from stitch_lineage.resolve.native_sql import (
     NativeResolution,
     Snippets,
@@ -387,6 +388,8 @@ def _name_candidates(
     consumed_fields: dict[int, set[int]],
     fields_by_id: dict[int, dict[str, Any]],
     join_aliases: dict[str, Any],
+    case_sensitive_tables: set[int],
+    case_sensitive_fields: set[int],
 ) -> tuple[set[int], bool]:
     """Candidate field ids for a by-name ref, plus whether the lookup is exact.
 
@@ -416,7 +419,8 @@ def _name_candidates(
     kind, source_id = context
     candidates: list[int] = []
     if kind == "table":
-        field_id = table_columns.get(source_id, {}).get(name.lower())
+        key = name if source_id in case_sensitive_tables else name.lower()
+        field_id = table_columns.get(source_id, {}).get(key)
         if field_id is not None:
             candidates = [field_id]
     else:
@@ -438,7 +442,11 @@ def _name_candidates(
                 {
                     field_id
                     for field_id in consumed_fields[source_id]
-                    if fields_by_id.get(field_id, {}).get("name", "").lower() == name.lower()
+                    if (
+                        fields_by_id.get(field_id, {}).get("name", "") == name
+                        if field_id in case_sensitive_fields
+                        else fields_by_id.get(field_id, {}).get("name", "").lower() == name.lower()
+                    )
                 }
             )
     return set(candidates) & field_ids, exact
@@ -466,6 +474,21 @@ def _record(consumed: dict[int, dict[str, Any]], field_id: int, clause: str, **f
     for flag, value in flags.items():
         if value:
             entry[flag] = True
+
+
+def _connection_database(*entries: dict[str, Any]) -> str | None:
+    """The SQL Server driver's physical database (details.db), never its display name.
+
+    Non-admin API responses may omit details altogether. Conflicting names are just
+    as unverifiable as an absent name: the resolver will decline qualified catalogs
+    rather than silently assign another Fabric warehouse's fields to this connection.
+    """
+    names = set()
+    for entry in entries:
+        details = entry.get("details")
+        if isinstance(details, dict) and isinstance(name := details.get("db"), str) and name:
+            names.add(name)
+    return names.pop() if len(names) == 1 else None
 
 
 def resolve_metabase(
@@ -499,7 +522,7 @@ def resolve_metabase(
         transitively, cycle-guarded with a visited set. Native SQL cards (legacy type
         "native", MBQL 5 first stage mbql.stage/native) resolve through
         resolve.native_sql: template tags are substituted, sqlglot parses the result
-        with the Snowflake dialect, and every column landing on a table Metabase knows
+        with the connection engine's dialect, and every column landing on a table Metabase knows
         becomes a `consumed_by` edge at confidence `parsed`. A field named by a field
         filter tag is exact -- that is a field id, not a parse. The edges are the same
         shape MBQL produces, so lineage composes through the existing binds_to hop
@@ -537,14 +560,29 @@ def resolve_metabase(
     db_names = {
         db.get("id"): str(db.get("name", "")) for db in payload.databases if isinstance(db, dict)
     }
+    databases = {db.get("id"): db for db in payload.databases}
+    native_dialects = {
+        db_id: metabase_dialect(metadata.get("engine") or databases.get(db_id, {}).get("engine"))
+        for db_id, metadata in payload.database_metadata.items()
+    }
     fields_by_id: dict[int, dict[str, Any]] = {}
     table_columns: dict[int, dict[str, int]] = {}
+    case_sensitive_tables: set[int] = set()
+    case_sensitive_fields: set[int] = set()
     # per database, the same field map indexed by written table name -- what native SQL
     # resolution needs and MBQL (which has field ids) does not
     native_index: dict[Any, TableIndex] = {}
     for db_id, metadata in payload.database_metadata.items():
         db_name = db_names.get(db_id, str(metadata.get("name", "")))
-        index = TableIndex({}, {}, {}, table_columns, set())
+        index = TableIndex(
+            {},
+            {},
+            {},
+            {},
+            set(),
+            database=_connection_database(metadata, databases.get(db_id, {})),
+            case_sensitive=native_dialects[db_id] == "tsql",
+        )
         native_index[db_id] = index
         tables = metadata.get("tables")
         for table in tables if isinstance(tables, list) else []:
@@ -553,6 +591,7 @@ def resolve_metabase(
             if included_schemas and str(table.get("schema", "")).casefold() not in included_schemas:
                 continue
             columns: dict[str, int] = {}
+            native_columns: dict[str, int] = {}
             fields = table.get("fields")
             for field in fields if isinstance(fields, list) else []:
                 if not isinstance(field, dict) or not isinstance(field.get("id"), int):
@@ -560,7 +599,10 @@ def resolve_metabase(
                 field_id = field["id"]
                 fields_by_id[field_id] = field
                 column_name = str(field.get("name", ""))
-                columns[column_name.lower()] = field_id
+                columns[column_name if index.case_sensitive else column_name.lower()] = field_id
+                native_columns[index.key(column_name)] = field_id
+                if index.case_sensitive:
+                    case_sensitive_fields.add(field_id)
                 properties = {
                     key: field[value]
                     for key, value in (
@@ -591,11 +633,14 @@ def resolve_metabase(
             if isinstance(table.get("id"), int):
                 table_id = table["id"]
                 table_columns[table_id] = columns
+                if index.case_sensitive:
+                    case_sensitive_tables.add(table_id)
                 schema_name, name = str(table.get("schema") or ""), str(table.get("name") or "")
-                index.by_qualified[(schema_name.casefold(), name.casefold())] = table_id
-                index.by_name.setdefault(name.casefold(), []).append(table_id)
+                index.by_qualified[(index.key(schema_name), index.key(name))] = table_id
+                index.by_name.setdefault(index.key(name), []).append(table_id)
                 index.location[table_id] = (schema_name, name)
-                index.field_ids.update(columns.values())
+                index.columns[table_id] = native_columns
+                index.field_ids.update(native_columns.values())
     field_ids = set(fields_by_id)
 
     cards_in_scope: list[dict[str, Any]] = []
@@ -638,6 +683,7 @@ def resolve_metabase(
                 template_tags,
                 snippets,
                 native_index.get(dataset_query.get("database")),
+                dialect=native_dialects.get(dataset_query.get("database"), "snowflake"),
             )
             natives[card_id] = native
             walk.upstream_cards.extend(native.upstream_cards)
@@ -684,6 +730,8 @@ def resolve_metabase(
             possible_fields,
             fields_by_id,
             ref.join_aliases,
+            case_sensitive_tables,
+            case_sensitive_fields,
         )
 
     refs_by_card: dict[int, list[Ref]] = {}

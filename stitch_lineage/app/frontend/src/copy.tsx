@@ -171,6 +171,7 @@ export const copy = {
   badges: {
     dbt: 'Managed by dbt. Produced by the dbt pipeline',
     snowflake: 'Source table. Landed in Snowflake, not managed by dbt',
+    fabric: 'Source table. Landed in Microsoft Fabric, not managed by dbt',
     metabase: 'Metabase (BI)',
   },
 
@@ -179,6 +180,7 @@ export const copy = {
     label: 'Managed by',
     dbt: 'dbt - the pipeline builds this table',
     snowflake: 'Nothing in dbt — a source table, landed in Snowflake',
+    fabric: 'Nothing in dbt — a source table, landed in Microsoft Fabric',
     metabase: 'Metabase',
   },
 
@@ -473,6 +475,7 @@ export const copy = {
     /** The three marks. The warehouse side splits by who manages it (#187). */
     dbt: 'managed by dbt',
     snowflake: 'source — landed in Snowflake, not dbt-managed',
+    fabric: 'source — landed in Microsoft Fabric, not dbt-managed',
     metabase: 'Metabase / BI',
     rollupThickness: 'thickness = contributing columns',
     exact: 'exact',

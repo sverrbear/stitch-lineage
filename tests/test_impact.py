@@ -479,3 +479,20 @@ def test_creator_display_is_consistent_across_impact_outputs(creator, expected):
     radius = column_blast_radius(base, column_node_id(FCT, "match_intensity"))
     assert radius.cards[0].owner == expected
     assert expected in format_blast_radius(radius)
+
+
+def test_fabric_case_only_rename_is_breaking_despite_stable_graph_id():
+    baseline, candidate = chain_graphs()
+    column = next(n for n in baseline.nodes if n.node_id == column_node_id(FCT, "match_intensity"))
+    renamed = column.model_copy(
+        update={
+            "name": "MATCH_INTENSITY",
+            "column": "MATCH_INTENSITY",
+            "properties": {"warehouse": "fabric"},
+        }
+    )
+    candidate = Graph(nodes=[*candidate.nodes, renamed], edges=candidate.edges)
+    diff, report = impact_from_graphs(baseline, candidate)
+    assert diff.removed == [column.node_id]
+    assert diff.added == [column.node_id]
+    assert any(item.node_type is NodeType.MB_CARD for item in report.impacted[column.node_id])

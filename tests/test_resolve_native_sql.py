@@ -378,3 +378,172 @@ def test_mbql_card_sourcing_a_native_card_inherits_parsed_confidence(instance):
     inherited = consumed_edge(resolution, 712, 102)
     assert inherited.evidence == {"via": "card__601"}
     assert inherited.confidence == Confidence.PARSED
+
+
+@pytest.mark.parametrize("engine", ["sqlserver", "mssql", "fabric"])
+def test_fabric_native_sql_top_and_bracket_identifiers(instance, engine):
+    metadata = dict(instance.database_metadata[2], engine=engine)
+    query = (
+        "SELECT TOP (5) [order_id], ISNULL([order_total], 0) AS revenue "
+        "FROM [ANALYTICS].[marts].[fct_orders] "
+        "WHERE 1 = 1 [[ AND [created_at] >= {{since}} ]]"
+    )
+    result = _resolve(
+        instance,
+        [_native_card(900, query, {"since": {"type": "date"}}), _native_stage_card(901, query)],
+        database_metadata={2: metadata},
+    )
+    for card_id in (900, 901):
+        assert set(consumed_by(result, card_id)) == {mb_field_node_id(i) for i in (100, 102, 103)}
+        assert not problems(result, card_id)
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "[Outside].[marts].[fct_orders]",
+        "[analytics].[marts].[fct_orders]",  # Fabric can be case sensitive
+        "[RemoteServer].[ANALYTICS].[marts].[fct_orders]",
+    ],
+)
+def test_fabric_native_foreign_warehouse_does_not_bind_same_name(instance, table):
+    metadata = dict(instance.database_metadata[2], engine="sqlserver")
+    result = _resolve(
+        instance,
+        [_native_card(902, f"SELECT [order_id] FROM {table}")],
+        database_metadata={2: metadata},
+    )
+    assert consumed_by(result, 902) == {}
+    assert result.unresolved_cards == [902]
+    assert not card_node(result, 902).properties.get("native_tables")
+    assert any("outside" in problem["reason"] for problem in problems(result, 902))
+
+
+def test_fabric_native_only_consumes_local_side_of_cross_warehouse_join(instance):
+    metadata = dict(instance.database_metadata[2], engine="sqlserver")
+    result = _resolve(
+        instance,
+        [
+            _native_card(
+                903,
+                "SELECT a.[order_id], b.[order_total] "
+                "FROM [ANALYTICS].[marts].[fct_orders] a "
+                "JOIN [OtherWarehouse].[marts].[fct_orders] b "
+                "ON a.[order_id] = b.[order_id]",
+            )
+        ],
+        database_metadata={2: metadata},
+    )
+    assert set(consumed_by(result, 903)) == {mb_field_node_id(100)}
+    assert result.unresolved_cards == [903]
+    assert card_node(result, 903).properties["native_tables"] == ["marts.fct_orders"]
+    assert any("outside" in problem["reason"] for problem in problems(result, 903))
+
+
+def test_fabric_native_catalog_requires_physical_connection_identity(instance):
+    metadata = dict(instance.database_metadata[2], engine="sqlserver")
+    database = {"id": 2, "name": "Analytics", "engine": "sqlserver"}
+    result = _resolve(
+        instance,
+        [
+            _native_card(904, "SELECT [order_id] FROM [Analytics].[marts].[fct_orders]"),
+            _native_card(905, "SELECT [order_id] FROM [marts].[fct_orders]"),
+        ],
+        databases=[database],
+        database_metadata={2: metadata},
+    )
+    assert consumed_by(result, 904) == {}
+    assert result.unresolved_cards == [904]
+    assert "cannot verify" in problems(result, 904)[0]["reason"]
+    assert set(consumed_by(result, 905)) == {mb_field_node_id(100)}
+
+
+def test_fabric_native_bracket_fallback_keeps_only_verified_tables(instance):
+    metadata = dict(instance.database_metadata[2], engine="sqlserver")
+    result = _resolve(
+        instance,
+        [
+            _native_card(
+                906,
+                "SELECT x.[order_id] FROM [ANALYTICS].[marts].[fct_orders] x "
+                "JOIN [OtherWarehouse].[marts].[dim_customers] y "
+                "ON x.[customer_id] = y.[customer_id] WHERE (",
+            ),
+            _native_card(907, "SELECT [order_id] FROM [marts].[fct_orders] WHERE ("),
+        ],
+        database_metadata={2: metadata},
+    )
+    for card_id in (906, 907):
+        assert consumed_by(result, card_id) == {}
+        assert card_id in result.unresolved_cards
+        assert card_node(result, card_id).properties["native_tables"] == ["marts.fct_orders"]
+        assert problems(result, card_id)[0]["reason"].startswith("native SQL parse failure")
+
+
+def test_fabric_native_case_distinct_tables_and_columns_resolve_separately(instance):
+    metadata = {
+        "id": 2,
+        "engine": "fabric",
+        "tables": [
+            {
+                "id": 50,
+                "schema": "dbo",
+                "name": "Orders",
+                "fields": [{"id": 500, "name": "ID"}, {"id": 501, "name": "id"}],
+            },
+            {
+                "id": 51,
+                "schema": "dbo",
+                "name": "orders",
+                "fields": [{"id": 502, "name": "id"}],
+            },
+        ],
+    }
+    result = _resolve(
+        instance,
+        [
+            _native_card(908, "SELECT [ID] FROM [dbo].[Orders]"),
+            _native_card(909, "SELECT [id] FROM [dbo].[Orders]"),
+            _native_card(910, "SELECT [id] FROM [dbo].[orders]"),
+            _native_card(911, "SELECT [ID] FROM [dbo].[orders]"),
+        ],
+        database_metadata={2: metadata},
+    )
+    for card_id, field_id in [(908, 500), (909, 501), (910, 502)]:
+        assert set(consumed_by(result, card_id)) == {mb_field_node_id(field_id)}
+        assert not problems(result, card_id)
+    assert consumed_by(result, 911) == {}
+    assert result.unresolved_cards == [911]
+
+
+def test_fabric_mbql_by_name_does_not_collapse_case_distinct_fields(instance):
+    def card(card_id, spelling):
+        result = _native_card(card_id, "")
+        result["dataset_query"] = {
+            "type": "query",
+            "database": 2,
+            "query": {"source-table": 50, "fields": [["field", spelling, None]]},
+        }
+        return result
+
+    metadata = {
+        "id": 2,
+        "engine": "fabric",
+        "tables": [
+            {
+                "id": 50,
+                "schema": "dbo",
+                "name": "Orders",
+                "fields": [{"id": 500, "name": "ID"}, {"id": 501, "name": "id"}],
+            }
+        ],
+    }
+    result = _resolve(
+        instance,
+        [card(912, "ID"), card(913, "id"), card(914, "Id")],
+        database_metadata={2: metadata},
+    )
+    assert set(consumed_by(result, 912)) == {mb_field_node_id(500)}
+    assert set(consumed_by(result, 913)) == {mb_field_node_id(501)}
+    assert consumed_by(result, 914) == {}
+    assert result.unresolved_cards == [914]

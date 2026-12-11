@@ -65,15 +65,27 @@ def diff_columns(base: Graph, candidate: Graph) -> ColumnDiff:
     is indistinguishable from a remove + add, and downstream consumers genuinely
     break either way.
     """
-    base_cols = {n.node_id: n.data_type for n in base.nodes if n.node_type is NodeType.COLUMN}
-    cand_cols = {n.node_id: n.data_type for n in candidate.nodes if n.node_type is NodeType.COLUMN}
+    base_cols = {n.node_id: n for n in base.nodes if n.node_type is NodeType.COLUMN}
+    cand_cols = {n.node_id: n for n in candidate.nodes if n.node_type is NodeType.COLUMN}
+    shared = set(base_cols) & set(cand_cols)
+    # Stable lowercased graph IDs predate Fabric. In case-sensitive Fabric, a change
+    # from ID to id can break consumers even though its graph ID is unchanged.
+    case_renames = {
+        nid
+        for nid in shared
+        if cand_cols[nid].properties.get("warehouse") == "fabric"
+        and (base_cols[nid].column or base_cols[nid].name)
+        != (cand_cols[nid].column or cand_cols[nid].name)
+    }
     return ColumnDiff(
-        removed=sorted(set(base_cols) - set(cand_cols)),
-        added=sorted(set(cand_cols) - set(base_cols)),
+        removed=sorted((set(base_cols) - set(cand_cols)) | case_renames),
+        added=sorted((set(cand_cols) - set(base_cols)) | case_renames),
         type_changed=[
-            TypeChange(node_id=nid, old_type=base_cols[nid], new_type=cand_cols[nid])
-            for nid in sorted(set(base_cols) & set(cand_cols))
-            if base_cols[nid] != cand_cols[nid]
+            TypeChange(
+                node_id=nid, old_type=base_cols[nid].data_type, new_type=cand_cols[nid].data_type
+            )
+            for nid in sorted(shared - case_renames)
+            if base_cols[nid].data_type != cand_cols[nid].data_type
         ],
     )
 

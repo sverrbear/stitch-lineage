@@ -226,6 +226,15 @@ describe('who manages a node (#187)', () => {
     expect(managerOfNode(get('source.demo.app.events::amount'))).toBe('snowflake')
   })
 
+  it('badges Fabric sources and their columns without changing dbt or BI ownership', () => {
+    const properties = { warehouse: 'fabric' }
+    for (const id of ['source.demo.app.events', 'source.demo.app.events::amount']) {
+      expect(managerOfNode({ ...get(id), properties })).toBe('fabric')
+    }
+    expect(managerOfNode({ ...get('model.demo.stg_payments'), properties })).toBe('dbt')
+    expect(managerOfNode({ ...get('mb_card::412'), properties })).toBe('metabase')
+  })
+
   it('leaves the Metabase side alone', () => {
     expect(managerOf('mb_field')).toBe('metabase')
     expect(managerOf('mb_card')).toBe('metabase')
