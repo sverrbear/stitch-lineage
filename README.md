@@ -567,7 +567,7 @@ to run locally:
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-pytest -q             # unit + end-to-end tests
+pytest -q --cov       # unit + end-to-end tests; 90% combined statement/branch coverage minimum
 ruff check .          # lint
 ruff format --check . # formatting
 lint-imports          # architecture seams (SPEC.md §4)
@@ -576,6 +576,19 @@ lint-imports          # architecture seams (SPEC.md §4)
 The app's source lives in [`stitch_lineage/app/frontend/`](https://github.com/sverrbear/stitch-lineage/tree/main/stitch_lineage/app/frontend) and its own
 README covers that stack. The built `dist/` is committed and bundled into the wheel — rebuild it
 with `npm run build` there whenever `src/` changes.
+
+CI runs the Python suite on Linux (3.11, 3.12, 3.13) and macOS (3.13), checks frontend
+types, tests, and generated assets with the Node version in `.nvmrc`, audits dependencies,
+and validates the GitHub workflows and the examples in `action/` with `actionlint`.
+The required `test` check passes only if all of those checks and package verification succeed.
+Python coverage and test reports, frontend test reports, and verified distributions are retained
+as workflow artifacts for seven days. CI also runs weekly to catch new dependency issues.
+
+Every PR and release tag builds and checks the source distribution and wheel, installs the wheel
+into a fresh environment, and runs [`scripts/release_smoke.py`](scripts/release_smoke.py).
+It checks the bundled frontend, installed CLI and server, and Mend success and recovery paths
+using synthetic fixtures. No production credentials are needed. The separate Metabase
+compatibility workflow exercises pinned real Metabase versions in disposable Docker containers.
 
 ## License
 

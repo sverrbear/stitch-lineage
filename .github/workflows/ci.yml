@@ -4,34 +4,78 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  # Re-run dependency audits even when the repository is quiet.
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  python:
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python: "3.13"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install
-        run: pip install -e ".[dev]"
-      - name: Audit Python dependencies
         run: |
-          python -m pip freeze --exclude-editable > "$RUNNER_TEMP/stitch-requirements.txt"
-          python -m venv "$RUNNER_TEMP/stitch-pip-audit"
-          "$RUNNER_TEMP/stitch-pip-audit/bin/pip" install pip-audit==2.10.1
-          "$RUNNER_TEMP/stitch-pip-audit/bin/pip-audit" --strict --no-deps --disable-pip -r "$RUNNER_TEMP/stitch-requirements.txt"
+          python -m pip install -e ".[dev]"
+          python -m pip check
       - name: Lint
         run: ruff check .
       - name: Format
         run: ruff format --check .
       - name: Architecture seams
         run: lint-imports
-      - name: Tests
-        run: pytest -q
-      # Keep the frontend in the required `test` job, including source-only PRs.
+      - name: Tests and coverage
+        run: |
+          mkdir -p "$RUNNER_TEMP/stitch-test-results"
+          python -m pytest -q --cov --cov-report=term-missing \
+            --cov-report="xml:$RUNNER_TEMP/stitch-test-results/coverage.xml" \
+            --junitxml="$RUNNER_TEMP/stitch-test-results/junit.xml"
+      - name: Audit Python dependencies
+        run: |
+          python -m pip freeze --exclude-editable > "$RUNNER_TEMP/stitch-requirements.txt"
+          python -m venv "$RUNNER_TEMP/stitch-pip-audit"
+          "$RUNNER_TEMP/stitch-pip-audit/bin/pip" install pip-audit==2.10.1
+          "$RUNNER_TEMP/stitch-pip-audit/bin/pip-audit" --strict --no-deps --disable-pip -r "$RUNNER_TEMP/stitch-requirements.txt"
+      - name: Retain Python test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-${{ matrix.python }}-${{ matrix.os }}-results
+          path: ${{ runner.temp }}/stitch-test-results/
+          retention-days: 7
+          if-no-files-found: warn
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
@@ -48,7 +92,7 @@ jobs:
         run: npm run typecheck
       - name: Frontend tests
         working-directory: stitch_lineage/app/frontend
-        run: npm test
+        run: npm test -- --reporter=default --reporter=junit --outputFile.junit="$RUNNER_TEMP/frontend-junit.xml"
       - name: Frontend build
         working-directory: stitch_lineage/app/frontend
         run: npm run build
@@ -57,5 +101,51 @@ jobs:
           if [[ -n "$(git status --porcelain --untracked-files=all --ignored -- stitch_lineage/app/frontend/dist)" ]]; then
             echo "::error::Frontend dist/ is stale. Run npm ci and npm run build in stitch_lineage/app/frontend, then commit all dist/ changes."
             git status --short --untracked-files=all --ignored -- stitch_lineage/app/frontend/dist
+            exit 1
+          fi
+      - name: Retain frontend test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-results
+          path: ${{ runner.temp }}/frontend-junit.xml
+          retention-days: 7
+          if-no-files-found: warn
+
+  workflows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate CI workflows and shipped workflow templates
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          "$RUNNER_TEMP/bin/actionlint" .github/workflows/*.yml action/*.yml
+
+  package:
+    uses: ./.github/workflows/package.yml
+
+  # Keep the existing branch-protection check name. A failed, skipped or cancelled
+  # dependency must fail the gate, even if the other lanes succeeded.
+  test:
+    needs: [python, frontend, workflows, package]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every CI lane to pass
+        env:
+          PYTHON_RESULT: ${{ needs.python.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          WORKFLOWS_RESULT: ${{ needs.workflows.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
+        run: |
+          printf 'Python: %s\nFrontend: %s\nWorkflows: %s\nPackage: %s\n' \
+            "$PYTHON_RESULT" "$FRONTEND_RESULT" "$WORKFLOWS_RESULT" "$PACKAGE_RESULT"
+          if [[ "$PYTHON_RESULT" != success || "$FRONTEND_RESULT" != success || \
+                "$WORKFLOWS_RESULT" != success || "$PACKAGE_RESULT" != success ]]; then
+            echo "::error::At least one required CI lane did not succeed."
             exit 1
           fi
