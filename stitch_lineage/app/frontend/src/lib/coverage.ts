@@ -64,7 +64,7 @@ export function coverageRows(coverage: Coverage | undefined): CoverageRow[] {
   const inferred = cov.columns_inferred ?? 0
   const excluded = cov.models_excluded ?? 0
 
-  return [
+  const rows: CoverageRow[] = [
     {
       key: 'columns',
       label: 'Columns traced',
@@ -111,7 +111,23 @@ export function coverageRows(coverage: Coverage | undefined): CoverageRow[] {
       note: null,
       noteHint: null,
     },
+    ...(cov.powerbi_datasets || cov.powerbi_reports || cov.powerbi_fields ? [{
+      key: 'powerbi',
+      label: 'Power BI fields bound',
+      value: cov.powerbi_fields_bound ?? 0,
+      total: cov.powerbi_fields ?? 0,
+      gap: cov.powerbi_unresolved?.length ?? 0,
+      list: null,
+      gapLabel: cov.powerbi_unresolved?.length ? `${cov.powerbi_unresolved.length} gaps` : null,
+      hint: 'Run stitch doctor --powerbi for missing schemas and bindings.',
+      note: `${cov.powerbi_datasets ?? 0} semantic models · ${cov.powerbi_reports ?? 0} reports · ${cov.powerbi_dashboards ?? 0} dashboards`,
+      noteHint: 'Report impact is potential, not individual visual usage.',
+    }] : []),
   ]
+  if (cov.powerbi_datasets && !cov.models_total && !cov.mbql_cards_total && !cov.native_cards_total) {
+    return rows.filter(row => row.key !== 'models' && row.key !== 'cards')
+  }
+  return rows
 }
 
 /** " (52%)" — omitted rather than divided by zero when there is no base to be a share of. */
@@ -128,7 +144,7 @@ export interface GraphStats {
   ageDays: number | null
 }
 
-const TYPE_ORDER: NodeType[] = ['source', 'model', 'column', 'mb_field', 'mb_card', 'mb_dashboard']
+const TYPE_ORDER: NodeType[] = ['source', 'model', 'column', 'mb_field', 'mb_card', 'mb_dashboard', 'pbi_field', 'pbi_dataset', 'pbi_report', 'pbi_dashboard']
 
 export function graphStats(graph: StitchGraph, now: Date): GraphStats {
   const counts = new Map<NodeType, number>()

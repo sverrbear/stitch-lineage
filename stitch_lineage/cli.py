@@ -44,6 +44,7 @@ from stitch_lineage.graph.impact import (
 )
 from stitch_lineage.graph.onboarding import first_impact_column
 from stitch_lineage.graph.schema import (
+    POWERBI_NODE_TYPES,
     Coverage,
     EdgeType,
     Graph,
@@ -72,6 +73,7 @@ from stitch_lineage.io.history_store import (
 )
 from stitch_lineage.io.mend_store import MendStoreError, plan_path, read_plan, write_plan
 from stitch_lineage.io.metabase_client import MetabaseAPIError, MetabaseClient, load_cached
+from stitch_lineage.io.powerbi_client import PowerBIAPIError, PowerBIClient, load_scan
 from stitch_lineage.io.slack_webhook import SlackWebhookError, post_message, split_message
 from stitch_lineage.io.staged_store import (
     DESCRIPTIONS_FILENAME,
@@ -88,13 +90,14 @@ from stitch_lineage.payloads import MetabasePayload
 from stitch_lineage.resolve.bind import bind
 from stitch_lineage.resolve.dbt import TRACE_REASON_LABELS, compiled_model_counts, resolve_dbt
 from stitch_lineage.resolve.metabase import resolve_metabase
+from stitch_lineage.resolve.powerbi import bind_powerbi, resolve_powerbi
 from stitch_lineage.resolve.types import TypeWaterfallResult, apply_type_waterfall
 from stitch_lineage.write.yaml_writer import WritePlan
 
 app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
-    help="dbt <-> Metabase column lineage.",
+    help="dbt lineage across Metabase and Power BI.",
 )
 console = Console()
 # provenance and other commentary go to stderr so stdout stays exactly the payload
@@ -176,7 +179,8 @@ def _metabase_url(config: Path) -> str | None:
     ${VAR} reference did not resolve. The URL is not a secret, so a literal is fine."""
     if not config.is_file():
         return None
-    url = _load_config_or_fail(config).metabase.url
+    mb = _load_config_or_fail(config).metabase
+    url = mb.url if mb else None
     return url if url and "${" not in url else None
 
 
@@ -197,7 +201,11 @@ def _table_prefixes(config: Path) -> list[str]:
     if not config.is_file():
         return []
     cfg = _load_config_or_fail(config)
-    prefixes = (db.table_prefix for db in cfg.metabase.databases if db.table_prefix)
+    mappings = [
+        *(cfg.metabase.databases if cfg.metabase else []),
+        *(cfg.powerbi.databases if cfg.powerbi else []),
+    ]
+    prefixes = (db.table_prefix for db in mappings if db.table_prefix)
     return list(dict.fromkeys(prefix for prefix in prefixes if "${" not in prefix))
 
 
@@ -210,6 +218,8 @@ def _require_metabase_env(
     will hit the API dies before any work, and _metabase_client() guards every other
     command that talks to Metabase.
     """
+    if cfg.metabase is None:
+        _fail("Metabase is not configured in stitch.yml")
     credentials.restore_api_key(cfg)
     try:
         cfg.metabase.require_env()
@@ -467,7 +477,15 @@ def build(
     config: ConfigOpt = None,
     no_metabase: Annotated[
         bool,
-        typer.Option("--no-metabase", help="Resolve the dbt side only (CI impact runs)."),
+        typer.Option(
+            "--no-metabase", help="Offline build: rebind BI metadata from the existing graph."
+        ),
+    ] = False,
+    no_powerbi: Annotated[
+        bool,
+        typer.Option(
+            "--no-powerbi", help="Reuse Power BI metadata from the existing graph without scanning."
+        ),
     ] = False,
     check: Annotated[
         bool,
@@ -488,10 +506,11 @@ def build(
         ),
     ] = False,
 ) -> None:
-    """Resolve dbt artifacts and the Metabase API into .stitch/graph.json."""
+    """Resolve dbt artifacts and configured BI sources into .stitch/graph.json."""
     _run_build(
         config=config,
         no_metabase=no_metabase,
+        no_powerbi=no_powerbi,
         check=check,
         docs=docs,
         infer_types=infer_types,
@@ -502,6 +521,7 @@ def _run_build(
     *,
     config: Path | None,
     no_metabase: bool = False,
+    no_powerbi: bool = False,
     check: bool = False,
     docs: bool | None = None,
     infer_types: bool = False,
@@ -513,14 +533,26 @@ def _run_build(
     """
     config = _resolve_config(config)
     cfg = _load_config_or_fail(config)
-    if not no_metabase:
+    if cfg.metabase and not no_metabase:
         # this run will call the API: fail now, not after docs generate and minutes of tracing
         _require_metabase_env(cfg, "stitch build", dbt_only_alternative=True)
+    # --no-metabase historically means an offline CI build; preserve that contract.
+    skip_powerbi = no_powerbi or no_metabase
+    if cfg.powerbi:
+        try:
+            # Reusing a scan skips acquisition only: binding still needs the current
+            # database/table mappings. Never overwrite a graph with unresolved mappings.
+            cfg.powerbi.require_mapping_env()
+            if not skip_powerbi:
+                cfg.powerbi.require_env()
+        except StitchConfigError as exc:
+            _fail(str(exc))
     target_path = _target_path(config, cfg)
     out_dir = _output_dir(config, cfg)
     graph_path = out_dir / "graph.json"
     database_map = [
-        (db.metabase_name, db.dbt_database, db.table_prefix) for db in cfg.metabase.databases
+        (db.metabase_name, db.dbt_database, db.table_prefix)
+        for db in (cfg.metabase.databases if cfg.metabase else [])
     ]
 
     if cfg.dbt.auto_docs if docs is None else docs:
@@ -566,11 +598,13 @@ def _run_build(
             "models_uncompiled": dbt_res.models_uncompiled,
         }
         metabase_version: str | None = None
-        metabase_side = True
+        metabase_side = cfg.metabase is not None
         case_mismatch_count = 0
         bindings_total = 0
 
-        if no_metabase:
+        if cfg.metabase is None:
+            pass
+        elif no_metabase:
             # SPEC section 10: reuse the committed baseline's Metabase side; the dbt side
             # changed, so binding must re-run against the reused mb_field nodes.
             baseline = read_graph(graph_path) if graph_path.is_file() else None
@@ -601,7 +635,12 @@ def _run_build(
                 )
                 progress.update(bind_task, completed=1)
                 nodes.extend(mb_nodes)
-                edges.extend(e for e in baseline.edges if e.edge_type in _MB_EDGE_TYPES)
+                mb_ids = {n.node_id for n in mb_nodes}
+                edges.extend(
+                    e
+                    for e in baseline.edges
+                    if e.edge_type in _MB_EDGE_TYPES and e.from_ in mb_ids and e.to in mb_ids
+                )
                 edges.extend(bind_res.edges)
                 metabase_version = baseline.metabase_version
                 case_mismatch_count = bind_res.case_mismatch_count
@@ -670,6 +709,43 @@ def _run_build(
                 unresolved_field_refs=mb_res.unresolved_field_refs,
             )
 
+        if cfg.powerbi:
+            pbi_task = progress.add_task("resolving Power BI", total=1)
+            if skip_powerbi:
+                baseline = read_graph(graph_path) if graph_path.is_file() else None
+                pbi_nodes = (
+                    [n for n in baseline.nodes if n.node_type in POWERBI_NODE_TYPES]
+                    if baseline
+                    else []
+                )
+                pbi_ids = {n.node_id for n in pbi_nodes}
+                pbi_edges = (
+                    [e for e in baseline.edges if e.from_ in pbi_ids and e.to in pbi_ids]
+                    if baseline
+                    else []
+                )
+                if not pbi_nodes:
+                    dbt_only_note = (dbt_only_note or "") + (
+                        "\nnote: no existing Power BI metadata -- run a full 'stitch build'"
+                    )
+            else:
+                try:
+                    workspaces = (
+                        load_scan(config.parent / cfg.powerbi.scan_file)
+                        if cfg.powerbi.scan_file
+                        else PowerBIClient(cfg.powerbi).fetch_all()
+                    )
+                except PowerBIAPIError as exc:
+                    _fail(str(exc))
+                pbi_nodes, pbi_edges = resolve_powerbi(workspaces)
+            pbi_res = bind_powerbi(
+                nodes, pbi_nodes, pbi_edges, cfg.powerbi.databases, cfg.powerbi.tables
+            )
+            nodes.extend(pbi_res.nodes)
+            edges.extend(pbi_res.edges)
+            coverage_fields.update(pbi_res.coverage)
+            progress.update(pbi_task, completed=1)
+
         # after binding: step 2 of the waterfall reads the binds_to edges just produced
         types_task = progress.add_task("resolving types", total=1)
         type_res = apply_type_waterfall(nodes, edges, dbt_res.inferred_types)
@@ -719,6 +795,18 @@ def _run_build(
         return
     console.print(f"wrote {graph_path} ({len(nodes)} nodes, {len(edges)} edges)")
     _print_coverage(graph.coverage, metabase_side, case_mismatch_count, bindings_total)
+    if cfg.powerbi:
+        c = graph.coverage
+        console.print(f"Power BI fields      {c.powerbi_fields_bound}/{c.powerbi_fields} bound")
+        console.print(
+            f"Power BI assets      {c.powerbi_datasets} semantic models, "
+            f"{c.powerbi_reports} reports, {c.powerbi_dashboards} dashboards"
+        )
+        if c.powerbi_unresolved:
+            console.print(
+                f"warning: {len(c.powerbi_unresolved)} Power BI coverage gaps "
+                "-> stitch doctor --powerbi"
+            )
     _print_type_sources(type_res)
     if previous is not None and not (
         previous.coverage.identifier_conflicts or graph.coverage.identifier_conflicts
@@ -1191,6 +1279,8 @@ def mend(
         _fail("a plan file argument only makes sense with --apply")
     config = _resolve_config(config)
     cfg = _load_config_or_fail(config)
+    if cfg.metabase is None:
+        _fail("stitch mend supports Metabase only; Power BI is read-only")
     out_dir = _output_dir(config, cfg)
     if make_plan:
         _mend_plan(
@@ -1499,6 +1589,9 @@ def doctor(
             "--unresolved-cards", help="List unresolved cards with per-field-ref reasons."
         ),
     ] = False,
+    powerbi: Annotated[
+        bool, typer.Option("--powerbi", help="List unresolved Power BI metadata and bindings.")
+    ] = False,
     dead: Annotated[
         bool,
         typer.Option(
@@ -1532,7 +1625,7 @@ def doctor(
         _print_write_access(cfg)
         return
 
-    if unbound or untraced or unresolved_cards or dead:
+    if unbound or untraced or unresolved_cards or dead or powerbi:
         graph = _read_graph_or_fail(graph_path)
         if unbound:
             _print_list("unbound models", graph.coverage.unbound_models)
@@ -1540,6 +1633,8 @@ def doctor(
             _print_untraced(graph)
         if unresolved_cards:
             _print_unresolved_cards(graph)
+        if powerbi:
+            _print_list("Power BI coverage gaps", graph.coverage.powerbi_unresolved)
         if dead:
             _print_dead(graph, json_output)
         return
@@ -1593,17 +1688,32 @@ def doctor(
         failed = True
         console.print(f"fail  graph.json not found at {graph_path} -- run 'stitch build'")
 
-    credentials.restore_api_key(cfg)
-    if cfg.metabase.missing_env:
-        names = ", ".join(dict.fromkeys(cfg.metabase.missing_env))
-        console.print(f"skip  Metabase: {names} not set -- skipping connectivity check")
-    else:
-        try:
-            version = _metabase_client(cfg).assert_version()
-            console.print(f"ok    Metabase reachable, version {version}")
-        except MetabaseAPIError as exc:
-            failed = True
-            console.print(f"fail  Metabase: {exc}")
+    if cfg.metabase:
+        credentials.restore_api_key(cfg)
+        if cfg.metabase.missing_env:
+            names = ", ".join(dict.fromkeys(cfg.metabase.missing_env))
+            console.print(f"skip  Metabase: {names} not set -- skipping connectivity check")
+        else:
+            try:
+                version = _metabase_client(cfg).assert_version()
+                console.print(f"ok    Metabase reachable, version {version}")
+            except MetabaseAPIError as exc:
+                failed = True
+                console.print(f"fail  Metabase: {exc}")
+    if cfg.powerbi:
+        if cfg.powerbi.missing_env:
+            console.print("skip  Power BI: " + ", ".join(cfg.powerbi.missing_env) + " not set")
+        else:
+            try:
+                if cfg.powerbi.scan_file:
+                    load_scan(config.parent / cfg.powerbi.scan_file)
+                    console.print("ok    Power BI scan file parses")
+                else:
+                    PowerBIClient(cfg.powerbi).fetch_all()
+                    console.print("ok    Power BI workspace scan succeeded")
+            except PowerBIAPIError as exc:
+                failed = True
+                console.print(f"fail  Power BI: {exc}")
 
     if failed:
         raise typer.Exit(code=1)
@@ -2273,7 +2383,7 @@ def _run_serve(
             staged_path=staged,
             descriptions_path=descriptions,
             apply_context=context,
-            mend=MendRuntime(config, graph_path) if config.is_file() else None,
+            mend=MendRuntime(config, graph_path) if context and context.cfg.metabase else None,
             strip_model_prefixes=_strip_model_prefixes(config),
             table_prefixes=_table_prefixes(config),
             bind_host=host,

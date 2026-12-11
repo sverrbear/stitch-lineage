@@ -12,10 +12,11 @@
 [![image](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://github.com/sverrbear/stitch-lineage/blob/main/pyproject.toml)
 [![image](https://img.shields.io/github/actions/workflow/status/sverrbear/stitch-lineage/ci.yml?branch=main&label=test)](https://github.com/sverrbear/stitch-lineage/actions/workflows/ci.yml)
 
-dbt ↔ Metabase column lineage — so you know what a column change breaks before you make it.
+dbt ↔ Metabase and Power BI column lineage — so you know what a column change breaks before you make it.
 
 Use `stitch` to trace a column from its source table through your dbt models into the Metabase
-fields, cards and dashboards that read it. It reads your dbt artifacts and the Metabase API and
+fields, cards and dashboards that read it, or into Power BI semantic models and their reports.
+It reads your dbt artifacts and the configured BI metadata and
 writes one plain local file, `.stitch/graph.json`, which the CLI queries and the browser app draws.
 
 stitch is **local-first**: no server, no warehouse backend, no hosted anything, and nothing it
@@ -26,8 +27,8 @@ re-executes rewritten queries and attempts rollback on execution failure. Declar
 the default; removing clauses or archiving cards requires explicit opt-in. Nothing else in the
 tool touches Metabase with anything but a GET.
 
-Requires **Python 3.11+**, a dbt project whose artifacts you can generate, and **Metabase 49 or
-newer** (the first release with API keys). Snowflake and Microsoft Fabric Warehouse
+Requires **Python 3.11+**, a dbt project whose artifacts you can generate, and either **Metabase
+49 or newer** or [Power BI metadata](#powerbi) (or both). Snowflake and Microsoft Fabric Warehouse
 (dbt-fabric) are supported SQL lineage targets.
 
 This project is alpha, in active development — the badge above is the released version. Full design in
@@ -127,13 +128,13 @@ Every other command reads that one graph file:
 
 | Command | Description |
 | ------- | ----------- |
-| `stitch build` | Resolve dbt + Metabase into `graph.json`. `--no-metabase` does the dbt side only; `--check` exits 1 on drift against a committed graph. |
+| `stitch build` | Resolve dbt + configured BI sources into `graph.json`. `--no-metabase` runs offline, reusing existing BI metadata; `--no-powerbi` skips the Power BI scan only; `--check` exits 1 on drift against a committed graph. |
 | `stitch impact` | What the last build changed, and what it hits. `--column <model.column>` for a point query, `--base <ref>` to diff a git ref. |
 | `stitch mend` | Repair the Metabase cards a column change broke. `--plan` classifies and writes `.stitch/mend_plan.json`; `--apply` executes it. Metabase repairs are also available through Mend in the local app. |
 | `stitch serve` | The local lineage and impact app on `127.0.0.1:8787` (`--port`, `--host`, `--no-open`). |
-| `stitch search <term>` | Find models, columns, Metabase fields, cards and dashboards. |
+| `stitch search <term>` | Find models, columns, Metabase and Power BI assets. |
 | `stitch apply` | Write staged descriptions and existing staged relationships into model YAML (`--dry-run` shows the diff). |
-| `stitch doctor` | Config, artifacts, graph and Metabase connectivity. `--unbound`, `--untraced`, `--unresolved-cards`, `--dead`, `--list-databases`, `--write-access`. |
+| `stitch doctor` | Config, artifacts, graph and BI connectivity. `--powerbi` lists Power BI coverage gaps; `--unbound`, `--untraced`, `--unresolved-cards`, `--dead`, `--list-databases`, `--write-access`. |
 | `stitch history` | The graph baselines past builds stored locally, keyed by commit sha. |
 | `stitch export` | `--format jsonl` for agents and warehouses, `--format site` for a static build of the app. |
 | `stitch --version` | Print the installed version. |
@@ -422,7 +423,7 @@ Mend refuse ambiguous snapshots; a case-only column rename is reported as breaki
 requires manual repair. Case-insensitive Fabric deployments may leave case-only matches
 unresolved rather than risk incorrect lineage.
 This supports Fabric's [T-SQL Warehouse/SQL analytics endpoint](https://learn.microsoft.com/en-us/fabric/data-warehouse/tsql-surface-area),
-not Power BI semantic-model lineage, Spark notebooks, or direct OneLake inspection.
+not Spark notebooks or direct OneLake inspection. For semantic-model lineage, configure Power BI separately below.
 An existing Snowflake project requires no changes.
 
 ### `dbt`
@@ -434,9 +435,105 @@ An existing Snowflake project requires no changes.
 | `auto_docs` | no | `false` | Run `dbt docs generate` at the start of every build. `--docs`/`--no-docs` overrides it per invocation. |
 | `docs_args` | no | `[]` | Extra args for that command, e.g. `["--target", "prod"]`. |
 
+### `powerbi`
+
+Power BI support is **read-only** and works with or without Metabase. Configure at least one of
+`metabase` or `powerbi` in `stitch.yml`. The interactive `stitch init` wizard remains
+Metabase-specific; for Power BI create/edit the YAML directly.
+
+The graph traces **dbt column → semantic-model field → semantic model → report → dashboard**
+(where the scanner provides tile/report associations). Cross-workspace reports resolve when
+both workspaces are scanned. Semantic-model dependencies reported by the scanner are also
+traced, with inferred confidence. Report/dashboard impact is **potential**, not proof of usage
+in an individual visual. Missing upstream models or dashboard tile references outside the
+scan are reported by `stitch doctor --powerbi`.
+
+**Live mode.** Register a Microsoft Entra service principal and have your Fabric administrator
+enable [read-only admin API access](https://learn.microsoft.com/en-us/power-bi/enterprise/read-only-apis-service-principal-authentication)
+and [metadata scanning](https://learn.microsoft.com/en-us/power-bi/enterprise/service-admin-metadata-scanning)
+with detailed schema and expression metadata for its security group. Configure only the
+workspace IDs you want to scan. Do not add admin-consent Power BI API permissions to the app;
+the scanner's service-principal access is controlled by tenant settings.
+
+```yaml
+dbt:
+  project_dir: .
+powerbi:
+  tenant_id: ${POWERBI_TENANT_ID}
+  client_id: ${POWERBI_CLIENT_ID}
+  client_secret: ${POWERBI_CLIENT_SECRET}
+  workspace_ids:
+    - "11111111-1111-1111-1111-111111111111"
+  databases:
+    - server: "example.datawarehouse.fabric.microsoft.com"
+      database: "Sales Warehouse"
+      dbt_database: "Sales Warehouse"
+      # Opt in only if the semantic model preserves the physical column names.
+      assume_name_preserving_columns: true
+      # table_prefix: ${USER_PREFIX}_
+```
+
+A database mapping with `assume_name_preserving_columns: true` permits inferred column
+binding for direct, untransformed Power Query `Sql.Database` navigation to a single
+schema/table. This is opt-in: the scanner does not provide physical source-column identity,
+so even direct navigation cannot establish whether a semantic column was renamed or
+calculated. The server/database and relation must match uniquely, and column names must
+match. Leave the option off unless you have verified that the columns preserve their physical
+names. For complex Power Query, native SQL, shared queries, Snowflake connections,
+Direct Lake and renamed fields, use reviewed explicit mappings:
+
+```yaml
+powerbi:
+  # live mode settings above, or scan_file below
+  tables:
+    - dataset_id: "22222222-2222-2222-2222-222222222222"
+      table: "Sales"
+      dbt_model: model.analytics.fct_sales
+      columns:
+        "Net Revenue": net_revenue
+        "Order ID": order_id
+```
+
+A nonempty `columns` map binds only the named semantic columns, with declared confidence.
+Omit `columns` only if you know the table preserves column names. Neither auto-binding nor
+declared mapping fabricates a missing dbt column. DAX measures, visual-level usage, complex M
+parsing, relationships inside semantic models and Power BI repair/writeback are not resolved
+in this version.
+
+**Offline scan-file mode.** Instead of the live credentials and `workspace_ids`, use a
+local JSON result from the [WorkspaceInfo GetScanResult API](https://learn.microsoft.com/en-us/rest/api/power-bi/admin/workspace-info-get-scan-result)
+(with the top-level `workspaces` array):
+
+```yaml
+powerbi:
+  scan_file: .stitch/cache/powerbi-scan.json
+  # databases and tables work the same as live mode
+```
+
+Keep the raw scan local; it may contain sensitive metadata and expressions. Stitch stores only
+normalized metadata and binding evidence in its graph, not credentials or full M expressions.
+A failed or malformed workspace scan stops the build rather than replacing a previously
+complete graph with incomplete metadata.
+
+```shell
+stitch build
+stitch doctor --powerbi
+stitch impact --column fct_sales.net_revenue
+stitch search "Sales report"
+stitch serve
+```
+
+Use `stitch build --no-powerbi` to reuse the Power BI nodes from an existing graph and rebind
+them against fresh dbt artifacts without reading the scan file or calling the scanner.
+`--no-metabase` preserves its historical offline/CI behavior and also skips Power BI scans.
+Credentials may be unset for graph-only commands or offline rebuilds, but environment
+variables used in Power BI database and table mappings must still be set when rebuilding
+so bindings can be recomputed correctly. The app, CLI impact/diff, JSONL and static export
+all consume the same graph.
+
 ### `metabase`
 
-Required — stitch has no default Metabase to talk to.
+Required unless Power BI is configured — stitch has no default Metabase to talk to.
 
 | Key | Required | Default | Description |
 | --- | -------- | ------- | ----------- |

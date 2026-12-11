@@ -99,6 +99,10 @@ export const NODE_TYPE_NAME: Record<NodeType, string> = {
   mb_field: 'field',
   mb_card: 'card',
   mb_dashboard: 'dashboard',
+  pbi_field: 'Power BI field',
+  pbi_dataset: 'semantic model',
+  pbi_report: 'Power BI report',
+  pbi_dashboard: 'Power BI dashboard',
 }
 
 /**
@@ -122,9 +126,10 @@ export const NODE_TYPE_NAME: Record<NodeType, string> = {
  * usable from a component with no index in hand. `nodeId` is therefore required in
  * practice for columns; without it a column falls back to `snowflake` unless Fabric metadata is present.
  */
-export type Manager = 'dbt' | 'snowflake' | 'fabric' | 'metabase'
+export type Manager = 'dbt' | 'snowflake' | 'fabric' | 'metabase' | 'powerbi'
 
 export function managerOf(nodeType: NodeType, nodeId?: string, warehouse?: unknown): Manager {
+  if (nodeType.startsWith('pbi_')) return 'powerbi'
   if (nodeType.startsWith('mb_')) return 'metabase'
   if (nodeType === 'model') return 'dbt'
   if (nodeType === 'source') return warehouse === 'fabric' ? 'fabric' : 'snowflake'
@@ -213,6 +218,12 @@ export function nodeContext(index: GraphIndex, node: GraphNode): string | null {
       return node.schema ?? null
     case 'source':
       return stringProperty(node, 'source_name') ?? node.schema ?? null
+    case 'pbi_field':
+      return [stringProperty(node, 'workspace_name'), stringProperty(node, 'dataset_name'), node.table].filter(Boolean).join(' / ') || null
+    case 'pbi_dataset':
+    case 'pbi_report':
+    case 'pbi_dashboard':
+      return stringProperty(node, 'workspace_name')
     case 'mb_field':
       return node.table ?? null
     case 'mb_card':

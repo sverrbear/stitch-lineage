@@ -20,6 +20,15 @@ class NodeType(StrEnum):
     MB_FIELD = "mb_field"
     MB_CARD = "mb_card"
     MB_DASHBOARD = "mb_dashboard"
+    PBI_FIELD = "pbi_field"
+    PBI_DATASET = "pbi_dataset"
+    PBI_REPORT = "pbi_report"
+    PBI_DASHBOARD = "pbi_dashboard"
+
+
+POWERBI_NODE_TYPES = frozenset(
+    {NodeType.PBI_FIELD, NodeType.PBI_DATASET, NodeType.PBI_REPORT, NodeType.PBI_DASHBOARD}
+)
 
 
 class EdgeType(StrEnum):
@@ -159,6 +168,12 @@ class Coverage(BaseModel):
     native_cards_total: int = 0
     dashboards: int = 0
     dashboards_total: int = 0
+    powerbi_datasets: int = 0
+    powerbi_reports: int = 0
+    powerbi_dashboards: int = 0
+    powerbi_fields: int = 0
+    powerbi_fields_bound: int = 0
+    powerbi_unresolved: list[str] = Field(default_factory=list)
     columns_traced: int = 0
     columns_total: int = 0
     columns_inferred: int = 0

@@ -14,7 +14,7 @@ import {
   nodeContext,
 } from '../lib/present'
 import { nodeHref } from '../router'
-import { NodeBadge, DbtMark, MetabaseMark, SnowflakeMark, FabricMark } from './badges'
+import { NodeBadge, DbtMark, MetabaseMark, SnowflakeMark, FabricMark, ManagerBadge } from './badges'
 import { copy } from '../copy'
 
 /**
@@ -115,7 +115,7 @@ export function ManagedByFact({ node }: { node: GraphNode }) {
 }
 
 /** Footer legend for the lineage canvas (spec §9 + confidence styling). */
-export function GraphLegend({ rollup = false, fabric = false }: { rollup?: boolean; fabric?: boolean }) {
+export function GraphLegend({ rollup = false, fabric = false, powerbi = false }: { rollup?: boolean; fabric?: boolean; powerbi?: boolean }) {
   return (
     <div className="graph-legend">
       {/* Who manages the table, in the order a chain runs: a source lands in the
@@ -129,6 +129,7 @@ export function GraphLegend({ rollup = false, fabric = false }: { rollup?: boole
       <span className="legend-item">
         <MetabaseMark size={12} /> {copy.legend.metabase}
       </span>
+      {powerbi && <span className="legend-item"><ManagerBadge nodeType="pbi_report" size={12} /> {copy.powerbi.badge}</span>}
       {rollup && (
         <span className="legend-item">
           <svg width="26" height="10">

@@ -12,7 +12,7 @@ import { copy } from '../copy'
 import { useStitch } from '../data'
 import { canvasSettled, CLICK_SLOP_PX } from '../lib/canvas'
 import { readableViewport } from '../lib/diagramViewport'
-import { metabaseLink } from '../lib/graph'
+import { metabaseLink, powerbiLink } from '../lib/graph'
 import { edgeFans, lineageFor, layoutLineage } from '../lib/lineage'
 import { initialLineageBlocks, neighbours, presentLineage, type LineageBlock } from '../lib/lineagePresentation'
 import { CONFIDENCE_HELP, displayName, managerOfNode, NODE_TYPE_NAME, nodeContext } from '../lib/present'
@@ -37,7 +37,7 @@ export function titleTarget(
   node: GraphNode,
   metabaseUrl: string | null,
 ): { href: string; external: boolean } {
-  const link = metabaseLink(metabaseUrl, node)
+  const link = powerbiLink(node) ?? metabaseLink(metabaseUrl, node)
   return link ? { href: link, external: true } : { href: nodeHref(node.node_id), external: false }
 }
 
@@ -55,7 +55,7 @@ function LineageNode({ data }: NodeProps<LineageFlowNode>) {
       <div className="flow-node-title">
         <NodeBadge node={node} />
         <a className="flow-node-name flow-node-link" href={target.href}
-          title={target.external ? copy.lineage.openInMetabase(name) : copy.lineage.openDetail(NODE_TYPE_NAME[node.node_type], name)}
+          title={target.external ? (node.node_type.startsWith("pbi_") ? copy.powerbi.open : copy.lineage.openInMetabase(name)) : copy.lineage.openDetail(NODE_TYPE_NAME[node.node_type], name)}
           target={target.external ? '_blank' : undefined} rel={target.external ? 'noreferrer' : undefined}
           onClick={(event) => event.stopPropagation()}>{name}</a>
       </div>
@@ -97,6 +97,7 @@ export function LineagePage({ nodeId, grain, embedded = false }: { nodeId: strin
   const Page = embedded ? 'section' : 'main'
   const { index, consequence } = useStitch()
   const fabric = useMemo(() => [...index.nodesById.values()].some((node) => node.properties?.warehouse === 'fabric'), [index])
+  const powerbi = useMemo(() => index.graph.nodes.some(node => node.node_type.startsWith("pbi_")), [index])
   const root = index.nodesById.get(nodeId)
   const impact = consequence.of(nodeId)
   const rootContext = root ? nodeContext(index, root) : null
@@ -195,7 +196,7 @@ export function LineagePage({ nodeId, grain, embedded = false }: { nodeId: strin
         {!embedded && <span className="graph-toolbar-title"><NodeBadge node={root} />
           <span className="graph-toolbar-name">{root.node_type === 'column' && rootContext ? `${rootContext}.` : ''}{displayName(root)}</span>
         </span>}
-        <span className="graph-toolbar-impact">{copy.lineage.downstreamCounts(impact.cards, impact.dashboards)}</span>
+        <span className="graph-toolbar-impact">{copy.lineage.downstreamCounts(impact.cards, impact.dashboards)}{impact.powerbiAssets ? ` · ${copy.powerbi.potentialCount(impact.powerbiAssets)}` : ""}</span>
         <div className="grain-toggle" role="group" aria-label={copy.lineage.grainLabel}>
           {(['column', 'table'] as const).map((option) => <a key={option} className={`grain-option${grain === option ? ' active' : ''}`}
             href={lineageHref(nodeId, option)} aria-current={grain === option ? 'page' : undefined}
@@ -229,7 +230,7 @@ export function LineagePage({ nodeId, grain, embedded = false }: { nodeId: strin
         </ReactFlow>
         {tip && <div className="edge-tooltip" style={{ left: tip.x + 12, top: tip.y + 12 }}>{tip.text}</div>}
       </div>
-      <GraphLegend fabric={fabric} />
+      <GraphLegend fabric={fabric} powerbi={powerbi} />
     </Page>
   )
 }

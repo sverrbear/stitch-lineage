@@ -28,7 +28,7 @@ import {
   type RelationshipRef,
 } from '../lib/details'
 import { layerGroups } from '../lib/fanout'
-import { metabaseLink } from '../lib/graph'
+import { metabaseLink, powerbiLink, walk } from '../lib/graph'
 import type { GraphIndex, Reach } from '../lib/graph'
 import {
   listStagedDescriptions,
@@ -153,7 +153,8 @@ function PanelHeader({
   if (embedded) {
     return <>{description ?? (node.description && <p className="panel-description">{node.description}</p>)}</>
   }
-  const link = metabaseLink(meta.metabase_url, node)
+  const pbiLink = powerbiLink(node)
+  const link = pbiLink ?? metabaseLink(meta.metabase_url, node)
   const archived = node.properties?.archived === true
   // undefined means "use the shared rule"; an explicit null suppresses the line.
   const shown = subtitle === undefined ? nodeContext(index, node) : subtitle
@@ -182,7 +183,7 @@ function PanelHeader({
         </a>
         {link && (
           <a className="button" href={link} target="_blank" rel="noreferrer">
-            {copy.node.openInMetabase}
+            {pbiLink ? copy.powerbi.open : copy.node.openInMetabase}
           </a>
         )}
       </div>
@@ -239,6 +240,65 @@ function DefinedAsBlock({ node }: { node: GraphNode }) {
   )
 }
 
+/** Power BI exposes model membership, not individual visual queries. */
+function PowerBIImpact({ nodeId }: { nodeId: string }) {
+  const { index } = useStitch()
+  const { reaches, truncated } = useMemo(() => {
+    const found = new Map<string, Reach>()
+    let truncated = false
+    if (!index.graph.nodes.some(n => n.node_type.startsWith('pbi_'))) return { reaches: [], truncated }
+    const starts = [nodeId, ...(index.columnsByModel.get(nodeId) ?? []).map(n => n.node_id)]
+    for (const id of starts) {
+      const result = walk(index, id, 'down')
+      truncated ||= result.truncated
+      for (const reach of result.reached.values()) {
+        if (reach.node.node_type.startsWith('pbi_')) found.set(reach.node.node_id, reach)
+      }
+    }
+    return { reaches: [...found.values()], truncated }
+  }, [index, nodeId])
+  if (reaches.length === 0 && !index.graph.nodes.some(n => n.node_type.startsWith('pbi_'))) return null
+  return <Section title={copy.powerbi.impact}>
+    <p className="muted">{copy.powerbi.potential}</p>
+    {truncated && <p className="muted">{copy.node.listTruncated}</p>}
+    {reaches.length === 0 ? <p className="muted">{copy.powerbi.noDependency}</p> :
+      (['pbi_dataset', 'pbi_report', 'pbi_dashboard', 'pbi_field'] as const).map(kind => {
+        const group = reaches.filter(r => r.node.node_type === kind)
+        return group.length ? <div key={kind}><h4 className="subhead">{plural(group.length, NODE_TYPE_NAME[kind])}</h4>{reachChips(group)}</div> : null
+      })}
+  </Section>
+}
+
+function PowerBIPanel({ node }: { node: GraphNode }) {
+  const { index } = useStitch()
+  const upstream = walk(index, node.node_id, 'up')
+  const downstream = walk(index, node.node_id, 'down')
+  return <article className="panel">
+    <PanelHeader node={node} />
+    <dl className="fact-list">
+      <ManagedByFact node={node} />
+      <Fact label={copy.powerbi.workspace}>{String(node.properties.workspace_name ?? '')}</Fact>
+      <Fact label={copy.powerbi.semanticModel}>{String(node.properties.dataset_name ?? '')}</Fact>
+      <Fact label={copy.powerbi.table}>{node.table}</Fact>
+      <Fact label={copy.powerbi.type}>{node.data_type}</Fact>
+    </dl>
+    <p className="muted">{copy.powerbi.readOnly}</p>
+    {node.properties.schema_available === false && <p className="chain-gap">{copy.powerbi.missingSchema}</p>}
+    {node.properties.schema_stale === true && <p className="chain-gap">{copy.powerbi.staleSchema}</p>}
+    <Section title={copy.powerbi.upstream}>
+      {reachChips([...upstream.reached.values()], upstream.truncated)}
+    </Section>
+    <Section title={copy.powerbi.downstream}>
+      {reachChips([...downstream.reached.values()], downstream.truncated)}
+    </Section>
+  </article>
+}
+
+function showMetabaseImpact(index: GraphIndex): boolean {
+  return !index.graph.nodes.some(n => n.node_type.startsWith('pbi_')) ||
+    !!index.graph.metabase_version || index.graph.nodes.some(n => n.node_type.startsWith('mb_'))
+}
+
 function ColumnPanel({ nodeId }: { nodeId: string }) {
   const { index } = useStitch()
   const staging = useStaging(index)
@@ -259,15 +319,16 @@ function ColumnPanel({ nodeId }: { nodeId: string }) {
         subtitle={detail.model ? `column of ${displayName(detail.model)}` : nodeContext(index, node)}
         description={<></>}
       />
-      <BiImpact
+      {showMetabaseImpact(index) && <BiImpact
         cards={detail.cards}
         counts={detail.counts}
         truncated={detail.downstreamTruncated}
         uncertainty={traceGap && (
           <span title={traceGap.hint}>{copy.node.impactTraceGap(traceGap.label)}</span>
         )}
-      />
+      />}
 
+      <PowerBIImpact nodeId={nodeId} />
       <Section title={copy.node.downstreamPaths(
         plural(detail.counts.downstreamModels, 'model'),
         plural(detail.counts.fields, 'Metabase field'),
@@ -520,13 +581,14 @@ function ModelPanel({ nodeId }: { nodeId: string }) {
         node={node}
         description={<></>}
       />
-      <BiImpact
+      {showMetabaseImpact(index) && <BiImpact
         cards={detail.cards}
         counts={usage}
         truncated={detail.usageTruncated}
         uncertainty={traceGaps > 0 && copy.node.impactModelGaps(plural(traceGaps, 'column'))}
-      />
+      />}
 
+      <PowerBIImpact nodeId={nodeId} />
       <Section title={copy.node.objectDetails}>
         <DescriptionEditor
           entity={entity}
@@ -679,6 +741,11 @@ export function NodePage({ nodeId }: { nodeId: string }) {
   switch (node.node_type) {
     case 'column':
       return <ColumnPanel key={nodeId} nodeId={nodeId} />
+    case 'pbi_dataset':
+    case 'pbi_field':
+    case 'pbi_report':
+    case 'pbi_dashboard':
+      return <PowerBIPanel key={nodeId} node={node} />
     case 'mb_card':
     case 'mb_dashboard':
     case 'mb_field':

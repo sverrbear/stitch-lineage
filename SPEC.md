@@ -73,7 +73,8 @@ stitch_lineage/
     metabase.py        #  │ unit-testable offline against cached payloads
     bind.py            # ─┘
   io/
-    metabase_client.py # requests + retry + cache; the only file that does HTTP
+    metabase_client.py # requests + retry + cache
+    powerbi_client.py # read-only workspace scanner
     artifacts.py       # reads manifest/catalog from target/
     graph_store.py     # read/write .stitch/graph.json, deterministic ordering
   graph/
@@ -94,7 +95,7 @@ stitch_lineage/
 Seam rules, enforced with `import-linter` in CI, not discipline:
 
 - `resolve/` imports neither `requests` nor filesystem code. Dicts in, node/edge lists out.
-- Only `io/metabase_client.py` performs HTTP. Only `write/yaml_writer.py` touches model YAML.
+- Only named `io/` clients perform HTTP. Only `write/yaml_writer.py` touches model YAML.
 - `graph/impact.py` and `app/` depend on `graph/schema.py` and `graph.json` — never on `resolve/` or `io/`.
 
 This is the one non-negotiable rule. It's what makes a Looker or BigQuery resolver a new module instead of a fork, and it's what kept the resolver identical across three architecture rewrites of this spec.
@@ -414,7 +415,7 @@ Implementation is deliberately boring: a Smitten-sized graph is a few thousand n
 
 **Readable diagram defaults.** Automatic framing never scales below 1:1. If the drawing cannot fit at readable scale, it frames the selection; an explicit **Show overview** may zoom out to fit everything. **Focus selection** returns to readable framing. Column lineage groups only the columns in the selected trace under their owning models, initially shows the selected group and up to two neighbours in each direction, and exposes every remaining adjacent group through counted expansion controls (four groups per click). Columns expand inside their model; field bindings are inspectable there or as explicit field nodes. Grouped edges retain their contributing evidence and the weakest confidence among contributions. Full-graph impact counts remain independent of the displayed subset and the existing trace cap stays labelled. Branch expansion anchors the selected group and preserves the viewport.
 
-**Fabric Warehouse support.** `dbt-fabric` manifests identify their adapter in `metadata.adapter_type`; this selects T-SQL for SQL parsing, qualification, schema updates, lineage, type inference and evidence rendering. Metabase native cards select T-SQL independently by the connection engine (`sqlserver`, `mssql` or `fabric`). Missing/other metadata preserves the historical Snowflake default. Fabric source and source-column nodes carry `properties.warehouse: fabric` so existing graphs still load and legacy badges stay unchanged. No Fabric API, Power BI integration or new credentials are introduced. The existing per-connection Metabase metadata boundary remains; foreign or unverified T-SQL catalog names are reported as gaps, rather than attributed to a same-named local table. Fabric identifier matching is case-sensitive; case-distinct identifiers that collide with the existing lowercased graph identity are omitted and listed in `coverage.identifier_conflicts` and `stitch doctor --untraced` rather than silently merged. Graph diffs and Mend block on ambiguous snapshots; case-only renames are breaking changes even if the stable lowercased graph ID is unchanged, and must be repaired manually.
+**Fabric Warehouse support.** `dbt-fabric` manifests identify their adapter in `metadata.adapter_type`; this selects T-SQL for SQL parsing, qualification, schema updates, lineage, type inference and evidence rendering. Metabase native cards select T-SQL independently by the connection engine (`sqlserver`, `mssql` or `fabric`). Missing/other metadata preserves the historical Snowflake default. Fabric source and source-column nodes carry `properties.warehouse: fabric` so existing graphs still load and legacy badges stay unchanged. The Fabric SQL adapter itself requires no Fabric API or new credentials; Power BI metadata is a separate opt-in connector. The existing per-connection Metabase metadata boundary remains; foreign or unverified T-SQL catalog names are reported as gaps, rather than attributed to a same-named local table. Fabric identifier matching is case-sensitive; case-distinct identifiers that collide with the existing lowercased graph identity are omitted and listed in `coverage.identifier_conflicts` and `stitch doctor --untraced` rather than silently merged. Graph diffs and Mend block on ambiguous snapshots; case-only renames are breaking changes even if the stable lowercased graph ID is unchanged, and must be repaired manually.
 
 **Manager badges.** Every node in the lineage view carries the mark of whoever **manages** it — not of the system it happens to sit in. The dbt mark on everything the pipeline produces (models, and the seeds and snapshots that reach the app as their dependents' upstreams); the **warehouse mark (Snowflake or Microsoft Fabric) on dbt `source`s**, which land in the warehouse by something nobody in this repo controls; the Metabase mark on fields, cards and dashboards. A column takes its table's manager. So a glance up a chain shows two boundaries rather than one: where the data arrived, where dbt starts owning it, and where the BI layer begins.
 
@@ -586,7 +587,7 @@ Repointing needs the **new** field ids, which exist only after the warehouse has
 
 Two additions to §4, both of them the existing rules holding rather than bending:
 
-- The HTTP seam now reads **only `io/` clients speak HTTP** — `io/metabase_client.py` and `io/slack_webhook.py`. What the rule protects was never the file count; it is that HTTP lives at the edge behind a named client so everything above it is testable with no network. Two clients, and no more without a spec change.
+- The HTTP seam now reads **only `io/` clients speak HTTP** — `io/metabase_client.py` and `io/slack_webhook.py`. What the rule protects was never the file count; it is that HTTP lives at the edge behind a named client so everything above it is testable with no network. The Power BI scanner adds `io/powerbi_client.py` as a third named client.
 - `mend/` splits the same way `resolve/` and `io/` do: `plan`, `rewrite`, `render` and `models` are **pure** (graphs and raw payloads in, a plan out) and `apply` is the only module that reaches `io/`. Both are `import-linter` contracts. Rewriting reuses the resolver's own shape vocabulary rather than carrying a second opinion about where a field ref can hide — rewriting is the inverse of the walk, and two walkers would diverge on the first Metabase upgrade.
 
 ### 14.6 Out of scope
@@ -651,3 +652,32 @@ The result retains per-card stale/skipped/failed/manual outcomes, distinguishes 
 rollback from rollback failure, and treats dashboard partial failures as failures. Static
 exports advertise Mend disabled; their client also refuses all Mend requests even if hosted
 beside an API. Existing same-origin and loopback Host protections cover the routes.
+
+### Power BI metadata connector (read-only)
+
+`powerbi` is an optional sibling of `metabase` in stitch.yml; at least one is required.
+The connector accepts either an Entra application identity (environment reference for its
+secret, explicit workspace UUIDs) or a local WorkspaceInfo scanner result. The I/O layer
+handles authentication, bounded scan polling, batches of at most 100 workspaces and JSON
+loading. Workspace-level retrieval failures and malformed metadata fail the build before
+graph publication; transient requests are retried only when safe. The pure resolver creates
+`pbi_field`, `pbi_dataset`, `pbi_report` and
+`pbi_dashboard` nodes. Dataset/report/dashboard identifiers are provider IDs; field ids
+are deterministic hashes of dataset, table and column identity. The graph schema version
+remains 1 with additive node types and coverage counters.
+
+Flow is dbt column `binds_to` Power BI field `consumed_by` semantic model `consumed_by`
+report `appears_on` dashboard. Tiles may refer directly to a semantic model; known upstream
+model dependencies from `upstreamDatasets` compose through inferred edges. Column binding
+is inferred only for direct SQL navigation with a configured server/database mapping that
+explicitly opts in to `assume_name_preserving_columns`; the scanner cannot establish
+physical source-column identity. Reviewed explicit table/column mappings are declared; no
+fuzzy matching. Report and dashboard impact through a semantic model is inferred: the scanner cannot establish individual
+visual usage. Unbound fields, missing or stale schemas, missing model associations and
+upstream model or dashboard tile references to unscanned assets are reported via coverage and
+`doctor --powerbi`. No measure/DAX or complex M resolver
+and no Power BI writes. Graph-only commands and historical offline builds continue to
+work without credentials; `--no-powerbi` reuses and rebinds existing Power BI nodes.
+All environment references used by Power BI binding configuration must resolve before
+a build, including an offline rebuild. Graph-only commands still tolerate missing variables.
+Mend remains Metabase-only, including in mixed graphs.
