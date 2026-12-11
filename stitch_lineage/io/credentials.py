@@ -70,6 +70,8 @@ def save_api_key(config: Path, url: str, variable: str, key: str) -> None:
 
 
 def restore_api_key(cfg: StitchConfig) -> None:
+    if cfg.metabase is None:
+        return
     variable = cfg.metabase._api_key_env
     if (
         cfg._config_path is None

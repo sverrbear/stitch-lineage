@@ -6,8 +6,17 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from ruamel.yaml import YAML
+
+from stitch_lineage.payloads import PowerBIDatabaseMapping, PowerBITableMapping
 
 _ENV_REF = re.compile(r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -67,6 +76,48 @@ class MetabaseConfig(BaseModel):
             raise StitchConfigError(
                 f"environment variable{'s' if plural else ''} {', '.join(names)} "
                 f"{'are' if plural else 'is'} referenced in stitch.yml but not set"
+            )
+
+
+class PowerBIConfig(BaseModel):
+    scan_file: str | None = None
+    tenant_id: str | None = None
+    client_id: str | None = None
+    client_secret: str | None = Field(default=None, repr=False)
+    workspace_ids: list[str] = Field(default_factory=list)
+    databases: list[PowerBIDatabaseMapping] = Field(default_factory=list)
+    tables: list[PowerBITableMapping] = Field(default_factory=list)
+    missing_env: list[str] = Field(default_factory=list, exclude=True, repr=False)
+    missing_mapping_env: list[str] = Field(default_factory=list, exclude=True, repr=False)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> "PowerBIConfig":
+        if self.scan_file:
+            if self.tenant_id or self.client_id or self.client_secret or self.workspace_ids:
+                raise ValueError("powerbi.scan_file cannot be combined with live scan settings")
+        elif not all((self.tenant_id, self.client_id, self.client_secret, self.workspace_ids)):
+            raise ValueError(
+                "powerbi requires scan_file or tenant_id, client_id, "
+                "client_secret and workspace_ids"
+            )
+        keys = [(m.dataset_id.casefold(), m.table.casefold()) for m in self.tables]
+        if len(set(keys)) != len(keys):
+            raise ValueError("duplicate powerbi.tables mapping")
+        return self
+
+    def require_env(self) -> None:
+        if self.missing_env:
+            raise StitchConfigError(
+                "Power BI environment variables not set: "
+                + ", ".join(dict.fromkeys(self.missing_env))
+            )
+
+    def require_mapping_env(self) -> None:
+        """Binding requires resolved mappings even when the scan is reused offline."""
+        if self.missing_mapping_env:
+            raise StitchConfigError(
+                "Power BI mapping environment variables not set: "
+                + ", ".join(dict.fromkeys(self.missing_mapping_env))
             )
 
 
@@ -177,7 +228,8 @@ class ServeConfig(BaseModel):
 class StitchConfig(BaseModel):
     _config_path: Path | None = PrivateAttr(default=None)
     dbt: DbtConfig = Field(default_factory=DbtConfig)
-    metabase: MetabaseConfig
+    metabase: MetabaseConfig | None = None
+    powerbi: PowerBIConfig | None = None
     relationships: RelationshipsConfig = Field(default_factory=RelationshipsConfig)
     write: WriteConfig = Field(default_factory=WriteConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
@@ -188,15 +240,17 @@ class StitchConfig(BaseModel):
 def load_config(path: Path, *, env: Mapping[str, str] | None = None) -> StitchConfig:
     """Parse and validate stitch.yml, interpolating ${ENV_VAR} references.
 
-    Hard rule: metabase.api_key and mend.slack_webhook must be whole-value env references
+    Hard rule: metabase.api_key, powerbi.client_secret and mend.slack_webhook must be
+    whole-value env references
     in the file -- a literal secret in stitch.yml is a startup error, not a warning.
 
-    Env interpolation of the metabase and mend sections is lazy/tolerant: a
+    Env interpolation of the metabase, powerbi and mend sections is lazy/tolerant: a
     referenced-but-unset env var is not a load error; the raw reference is kept, the name
     recorded on cfg.<section>.missing_env, and require_env() raises when a command that
-    actually needs the credential runs. Both sections hold values that only exist in CI, and
-    a laptop without them must still be able to run `stitch serve`. All other sections
-    interpolate strictly.
+    actually needs the values runs. Power BI records missing mapping variables separately
+    because an offline build rebinds using these mappings without needing scan credentials
+    or a scan file. A laptop without the variables must still be able to run `stitch serve`.
+    All other sections interpolate strictly.
     """
     if not path.is_file():
         raise StitchConfigError(f"config file not found: {path} -- run 'stitch init' to create one")
@@ -209,25 +263,39 @@ def load_config(path: Path, *, env: Mapping[str, str] | None = None) -> StitchCo
         raise StitchConfigError(f"{path} must contain a YAML mapping")
 
     metabase = raw.get("metabase")
-    if not isinstance(metabase, dict):
-        raise StitchConfigError("metabase section is required -- see SPEC.md section 6.1")
-    api_key = metabase.get("api_key")
-    if api_key is None:
-        raise StitchConfigError(
-            "metabase.api_key is required -- set it to an environment variable reference "
-            "like ${STITCH_METABASE_API_KEY}"
-        )
-    if not isinstance(api_key, str) or _ENV_REF.fullmatch(api_key) is None:
-        raise StitchConfigError(
-            "metabase.api_key must be an environment variable reference like "
-            "${STITCH_METABASE_API_KEY} -- a literal key in stitch.yml is an error"
-        )
-    if not metabase.get("url"):
-        raise StitchConfigError("metabase.url is required")
-    if not metabase.get("databases"):
-        raise StitchConfigError(
-            "metabase.databases is required -- run 'stitch doctor --list-databases'"
-        )
+    powerbi = raw.get("powerbi")
+    if metabase is None and powerbi is None:
+        raise StitchConfigError("configure at least one of metabase or powerbi")
+    api_key = None
+    if metabase is not None:
+        if not isinstance(metabase, dict):
+            raise StitchConfigError("metabase section is required -- see SPEC.md section 6.1")
+        api_key = metabase.get("api_key")
+        if api_key is None:
+            raise StitchConfigError(
+                "metabase.api_key is required -- set it to an environment variable reference "
+                "like ${STITCH_METABASE_API_KEY}"
+            )
+        if not isinstance(api_key, str) or _ENV_REF.fullmatch(api_key) is None:
+            raise StitchConfigError(
+                "metabase.api_key must be an environment variable reference like "
+                "${STITCH_METABASE_API_KEY} -- a literal key in stitch.yml is an error"
+            )
+        if not metabase.get("url"):
+            raise StitchConfigError("metabase.url is required")
+        if not metabase.get("databases"):
+            raise StitchConfigError(
+                "metabase.databases is required -- run 'stitch doctor --list-databases'"
+            )
+
+    if isinstance(powerbi, dict):
+        secret = powerbi.get("client_secret")
+        if secret is not None and (
+            not isinstance(secret, str) or _ENV_REF.fullmatch(secret) is None
+        ):
+            raise StitchConfigError(
+                "powerbi.client_secret must be an environment variable reference"
+            )
 
     mend = raw.get("mend")
     if isinstance(mend, dict):
@@ -244,15 +312,37 @@ def load_config(path: Path, *, env: Mapping[str, str] | None = None) -> StitchCo
 
     missing: list[str] = []
     mend_missing: list[str] = []
-    lazy = {"metabase": missing, "mend": mend_missing}
+    powerbi_missing: list[str] = []
+    powerbi_mapping_missing: list[str] = []
+    lazy = {"metabase": missing, "mend": mend_missing, "powerbi": powerbi_missing}
     env = os.environ if env is None else env
-    interpolated = {key: _interpolate_env(value, lazy.get(key), env) for key, value in raw.items()}
+    interpolated = {}
+    for key, value in raw.items():
+        if key == "powerbi" and isinstance(value, dict):
+            # Track omissions by subsection during interpolation: the same variable can
+            # appear in both the scan settings and a binding map.
+            section = {}
+            for field, item in value.items():
+                absent: list[str] = []
+                section[field] = _interpolate_env(item, absent, env)
+                powerbi_missing.extend(absent)
+                if field in {"databases", "tables"}:
+                    powerbi_mapping_missing.extend(absent)
+            interpolated[key] = section
+        else:
+            interpolated[key] = _interpolate_env(value, lazy.get(key), env)
     try:
         cfg = StitchConfig.model_validate(interpolated)
     except ValidationError as exc:
-        raise StitchConfigError(f"invalid stitch.yml: {exc}") from exc
-    cfg.metabase.missing_env = missing
-    cfg.metabase._api_key_env = _ENV_REF.fullmatch(api_key).group("name")
+        raise StitchConfigError(
+            f"invalid stitch.yml: {exc.errors(include_input=False, include_url=False)}"
+        ) from exc
+    if cfg.metabase is not None:
+        cfg.metabase.missing_env = missing
+        cfg.metabase._api_key_env = _ENV_REF.fullmatch(api_key).group("name")
+    if cfg.powerbi is not None:
+        cfg.powerbi.missing_env = powerbi_missing
+        cfg.powerbi.missing_mapping_env = powerbi_mapping_missing
     cfg._config_path = path.resolve()
     cfg.mend.missing_env = mend_missing
     return cfg

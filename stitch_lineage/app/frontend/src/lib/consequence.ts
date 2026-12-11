@@ -23,7 +23,7 @@
 // and ~950 cards + ~60 dashboards fit in 32 words per node — under a megabyte for
 // the whole graph, in one flat allocation that is dropped once the counts are in.
 
-import { plural } from '../copy'
+import { copy, plural } from '../copy'
 import { isFlowEdge, type GraphIndex } from './graph'
 import type { GraphNode } from '../types'
 
@@ -32,6 +32,8 @@ export interface Consequence {
   cards: number
   /** Distinct dashboards those cards sit on. */
   dashboards: number
+  /** Potential reports and dashboards downstream through Power BI semantic models. */
+  powerbiAssets?: number
 }
 
 const NONE: Consequence = { cards: 0, dashboards: 0 }
@@ -62,13 +64,16 @@ export function buildConsequenceIndex(index: GraphIndex): ConsequenceIndex {
   // Bit slots: cards first, then dashboards, so one union loop covers both.
   const cardSlot = new Map<string, number>()
   const dashSlot = new Map<string, number>()
+  const powerbiSlot = new Map<string, number>()
   for (const node of nodes) {
     if (node.node_type === 'mb_card') cardSlot.set(node.node_id, cardSlot.size)
     else if (node.node_type === 'mb_dashboard') dashSlot.set(node.node_id, dashSlot.size)
+    else if (node.node_type === 'pbi_report' || node.node_type === 'pbi_dashboard') powerbiSlot.set(node.node_id, powerbiSlot.size)
   }
   const cardWords = Math.ceil(cardSlot.size / WORD)
   const dashWords = Math.ceil(dashSlot.size / WORD)
-  const stride = cardWords + dashWords
+  const mbWords = cardWords + dashWords
+  const stride = mbWords + Math.ceil(powerbiSlot.size / WORD)
 
   const counts = new Map<string, Consequence>()
   if (stride === 0) {
@@ -85,6 +90,8 @@ export function buildConsequenceIndex(index: GraphIndex): ConsequenceIndex {
   const markSelf = (node: GraphNode, at: number) => {
     const card = cardSlot.get(node.node_id)
     if (card !== undefined) bits[at + (card >>> 5)] |= 1 << (card & 31)
+    const pbi = powerbiSlot.get(node.node_id)
+    if (pbi !== undefined) bits[at + mbWords + (pbi >>> 5)] |= 1 << (pbi & 31)
     const dash = dashSlot.get(node.node_id)
     if (dash !== undefined) {
       const bit = cardWords * WORD + dash
@@ -152,12 +159,15 @@ export function buildConsequenceIndex(index: GraphIndex): ConsequenceIndex {
     let cards = 0
     let dashboards = 0
     for (let w = 0; w < cardWords; w++) cards += popcount(bits[at + w])
-    for (let w = cardWords; w < stride; w++) dashboards += popcount(bits[at + w])
+    for (let w = cardWords; w < mbWords; w++) dashboards += popcount(bits[at + w])
+    let powerbiAssets = 0
+    for (let w = mbWords; w < stride; w++) powerbiAssets += popcount(bits[at + w])
     // a node never counts as its own consequence: a card's answer is the dashboards
     // it is on, not "1 card"
     if (nodes[i].node_type === 'mb_card') cards -= 1
     else if (nodes[i].node_type === 'mb_dashboard') dashboards -= 1
-    if (cards > 0 || dashboards > 0) counts.set(nodes[i].node_id, { cards, dashboards })
+    if (powerbiSlot.has(nodes[i].node_id)) powerbiAssets -= 1
+    if (cards > 0 || dashboards > 0 || powerbiAssets > 0) counts.set(nodes[i].node_id, { cards, dashboards, ...(powerbiAssets > 0 ? { powerbiAssets } : {}) })
   }
 
   return { of: (nodeId) => counts.get(nodeId) ?? NONE }
@@ -180,12 +190,13 @@ function popcount(word: number): number {
  * "nothing depends on this" is exactly what the reader is looking for.
  */
 export function consequenceLabel(node: GraphNode, counts: Consequence): string | null {
-  if (node.node_type === 'mb_dashboard') return null
+  if (node.node_type === 'mb_dashboard' || node.node_type === 'pbi_dashboard') return null
   const parts: string[] = []
-  if (node.node_type !== 'mb_card') {
+  if (node.node_type !== 'mb_card' && !node.node_type.startsWith('pbi_') && (counts.cards > 0 || !counts.powerbiAssets)) {
     parts.push(counts.cards === 0 ? 'no cards' : plural(counts.cards, 'card'))
   }
   if (counts.dashboards > 0) parts.push(plural(counts.dashboards, 'dashboard'))
+  if (counts.powerbiAssets) parts.push(copy.powerbi.potentialCount(counts.powerbiAssets))
   return parts.length > 0 ? parts.join(' · ') : null
 }
 

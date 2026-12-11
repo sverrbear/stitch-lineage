@@ -36,6 +36,10 @@ export const NODE_TYPE_ORDER: NodeType[] = [
   'mb_dashboard',
   'source',
   'mb_field',
+  'pbi_dataset',
+  'pbi_report',
+  'pbi_dashboard',
+  'pbi_field',
 ]
 
 export const NODE_TYPE_LABEL: Record<NodeType, string> = {
@@ -45,11 +49,15 @@ export const NODE_TYPE_LABEL: Record<NodeType, string> = {
   mb_dashboard: 'Dashboards',
   source: 'Sources',
   mb_field: 'Metabase fields',
+  pbi_field: 'Power BI fields',
+  pbi_dataset: 'Power BI semantic models',
+  pbi_report: 'Power BI reports',
+  pbi_dashboard: 'Power BI dashboards',
 }
 
 function extrasOf(node: GraphNode): Array<[string, string]> {
   const extras: Array<[string, string]> = []
-  for (const key of ['title', 'collection_name', 'collection'] as const) {
+  for (const key of ['title', 'collection_name', 'collection', 'workspace_name', 'dataset_name'] as const) {
     const value = node.properties?.[key]
     if (typeof value === 'string' && value) extras.push([`properties.${key}`, value.toLowerCase()])
   }

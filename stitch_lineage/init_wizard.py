@@ -722,6 +722,8 @@ def run_init(
     prompter.say(f"found {facts.model_count} models and {facts.source_count} sources")
 
     session_env: dict[str, str] = {}
+    if existing and existing.metabase is None:
+        raise StitchInitError("Power BI is configured already; run stitch build and stitch serve")
     configured_url = existing.metabase.url if existing else env.get(URL_VAR)
     if configured_url and "${" not in configured_url:
         try:

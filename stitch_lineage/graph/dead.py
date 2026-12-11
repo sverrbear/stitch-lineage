@@ -29,7 +29,13 @@ _NO_CARDS = (
 _NOTHING = "nothing flagged -- no unconsumed columns, dead models or archived-but-bound cards"
 
 _OWNER_TYPES = (NodeType.MODEL, NodeType.SOURCE)
-_CONSUMER_TYPES = (NodeType.MB_CARD, NodeType.MB_DASHBOARD)
+_CONSUMER_TYPES = (
+    NodeType.MB_CARD,
+    NodeType.MB_DASHBOARD,
+    NodeType.PBI_DATASET,
+    NodeType.PBI_REPORT,
+    NodeType.PBI_DASHBOARD,
+)
 
 
 class DeadColumnGroup(BaseModel):
@@ -92,6 +98,7 @@ class DeadReport(BaseModel):
     columns_total: int = 0
     models_total: int = 0
     cards_total: int = 0
+    powerbi_datasets_total: int = 0
     unconsumed_columns: list[DeadColumnGroup] = Field(default_factory=list)
     dead_models: list[DeadModel] = Field(default_factory=list)
     archived_cards_bound: list[ArchivedCardBinding] = Field(default_factory=list)
@@ -263,6 +270,13 @@ def dead_report(graph: Graph) -> DeadReport:
         columns_total=sum(len(ids) for ids in columns_by_owner.values()),
         models_total=len(models),
         cards_total=len(cards),
+        powerbi_datasets_total=sum(n.node_type is NodeType.PBI_DATASET for n in graph.nodes),
+        caveat=(
+            "Stitch sees only the configured Metabase and Power BI metadata. Power BI "
+            "report impact is potential, and unbound fields may hide usage; review before deleting."
+            if any(n.node_type is NodeType.PBI_DATASET for n in graph.nodes)
+            else CAVEAT
+        ),
         unconsumed_columns=groups,
         dead_models=dead_models,
         archived_cards_bound=archived_bound,
@@ -303,7 +317,7 @@ def format_dead_report(report: DeadReport) -> str:
         f"{'cards only on archived dashboards':<36}{len(report.cards_only_on_archived_dashboards)}",
         "",
     ]
-    if not report.cards_total:
+    if not report.cards_total and not report.powerbi_datasets_total:
         lines.extend([*_note(_NO_CARDS), ""])
     lines.extend([*_note(report.caveat), ""])
 

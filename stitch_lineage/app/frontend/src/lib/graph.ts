@@ -24,7 +24,7 @@ export function modelIdOfColumn(nodeId: string): string | null {
   const sep = nodeId.indexOf('::')
   if (sep <= 0) return null
   const head = nodeId.slice(0, sep)
-  return head.startsWith('mb_') ? null : head
+  return head.startsWith('mb_') || head.startsWith('pbi_') ? null : head
 }
 
 /** Last path segment of a node id: `model.smitten.fct_matches::user_id` -> `user_id`. */
@@ -50,6 +50,17 @@ export function metabaseLink(metabaseUrl: string | null, node: GraphNode): strin
   if (node.node_type === 'mb_card') return `${base}/question/${id}`
   if (node.node_type === 'mb_dashboard') return `${base}/dashboard/${id}`
   return null
+}
+
+export function powerbiLink(node: GraphNode): string | null {
+  const workspace = node.properties?.workspace_id
+  const kind = node.node_type === 'pbi_report' ? 'reports'
+    : node.node_type === 'pbi_dashboard' ? 'dashboards' : null
+  const id = node.properties?.[kind === 'reports' ? 'report_id' : 'dashboard_id']
+  if (!kind || typeof workspace !== 'string' || typeof id !== 'string') return null
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  if (!uuid.test(workspace) || !uuid.test(id)) return null
+  return `https://app.powerbi.com/groups/${workspace}/${kind}/${id}`
 }
 
 /**

@@ -1,6 +1,6 @@
 // TypeScript mirror of stitch_lineage/graph/schema.py (graph.json schema_version 1).
 
-export type NodeType = 'source' | 'model' | 'column' | 'mb_field' | 'mb_card' | 'mb_dashboard'
+export type NodeType = 'source' | 'model' | 'column' | 'mb_field' | 'mb_card' | 'mb_dashboard' | 'pbi_field' | 'pbi_dataset' | 'pbi_report' | 'pbi_dashboard'
 
 export type EdgeType =
   | 'references'
@@ -50,6 +50,12 @@ export interface Coverage {
   native_cards_total?: number
   dashboards?: number
   dashboards_total?: number
+  powerbi_datasets?: number
+  powerbi_reports?: number
+  powerbi_dashboards?: number
+  powerbi_fields?: number
+  powerbi_fields_bound?: number
+  powerbi_unresolved?: string[]
   columns_traced?: number
   columns_total?: number
   columns_inferred?: number

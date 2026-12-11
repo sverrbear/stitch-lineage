@@ -99,6 +99,7 @@ const MARK: Record<Manager, (props: MarkProps) => ReactElement> = {
   dbt: DbtMark,
   snowflake: SnowflakeMark,
   metabase: MetabaseMark,
+  powerbi: ({ size, color = "#e5b329", className }) => <Mark path="M3 13h5v8H3zM10 8h5v13h-5zM17 3h5v18h-5z" label={copy.powerbi.badge} size={size} color={color} className={className} />,
 }
 
 /**

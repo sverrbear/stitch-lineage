@@ -108,6 +108,36 @@ describe('the impact-first object answer', () => {
     }
   })
 
+  it('surfaces Power BI impact and a report detail without presenting it as a Metabase card', () => {
+    const graph = fixtureGraph()
+    const workspace = '11111111-1111-1111-1111-111111111111'
+    const report = '33333333-3333-3333-3333-333333333333'
+    const fieldId = 'pbi_field::field'
+    const datasetId = 'pbi_dataset::dataset'
+    const reportId = `pbi_report::${report}`
+    const col = 'model.demo.fct_revenue::net_revenue'
+    graph.nodes.push(
+      { node_id: fieldId, node_type: 'pbi_field', name: 'Net Revenue', properties: { workspace_name: 'Finance' } },
+      { node_id: datasetId, node_type: 'pbi_dataset', name: 'Revenue model', properties: { workspace_name: 'Finance' } },
+      { node_id: reportId, node_type: 'pbi_report', name: 'Revenue Power BI report', properties: { workspace_id: workspace, workspace_name: 'Finance', report_id: report } },
+    )
+    graph.edges.push(
+      { from: col, to: fieldId, edge_type: 'binds_to', confidence: 'declared', evidence: {} },
+      { from: fieldId, to: datasetId, edge_type: 'consumed_by', confidence: 'exact', evidence: {} },
+      { from: datasetId, to: reportId, edge_type: 'consumed_by', confidence: 'inferred', evidence: {} },
+    )
+    const html = render(col, graph)
+    expect(html).toContain('Power BI impact')
+    expect(html).toContain('Revenue Power BI report')
+    expect(html).toContain('Potential report and dashboard impact')
+    expect(html).toContain('Consumed by 2 cards on 1 dashboard.')
+    expect(buildConsequenceIndex(buildIndex(graph)).of(col).powerbiAssets).toBe(1)
+    const detail = render(reportId, graph)
+    expect(detail).toContain('Upstream dependencies')
+    expect(detail).toContain('Revenue model')
+    expect(detail).toContain(`https://app.powerbi.com/groups/${workspace}/reports/${report}`)
+  })
+
   it('retains the dashboard reverse view instead of presenting a terminal dashboard as zero impact', () => {
     const html = render('mb_dash::7')
     expect(html).not.toContain('impact-section')

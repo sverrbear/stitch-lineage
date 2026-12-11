@@ -19,7 +19,8 @@ def first_impact_column(graph: Graph) -> str | None:
     starts = sorted(
         node.node_id
         for node in graph.nodes
-        if node.node_type is NodeType.MB_CARD and not node.properties.get("archived")
+        if node.node_type in (NodeType.MB_CARD, NodeType.PBI_REPORT)
+        and not node.properties.get("archived")
     )
     seen = set(starts)
     queue = deque((node_id, 0) for node_id in starts)
