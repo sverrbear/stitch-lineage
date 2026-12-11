@@ -756,3 +756,9 @@ def test_migrate_relationships_declines_when_the_target_form_is_meta(tmp_path):
     result = runner.invoke(app, ["migrate-relationships", "--config", str(config)])
     assert result.exit_code == 0
     assert "nothing to migrate to" in plain(result.stdout)
+
+
+def test_coverage_report_surfaces_fabric_identifier_conflicts():
+    output = _coverage_output(Coverage(identifier_conflicts=["source.demo.orders: ID, id"]))
+    assert "Fabric identifier conflicts omitted from lineage" in output
+    assert "stitch doctor --untraced" in output

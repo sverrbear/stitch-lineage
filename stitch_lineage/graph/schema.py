@@ -176,6 +176,7 @@ class Coverage(BaseModel):
     unresolved_cards: list[int] = Field(default_factory=list)
     unresolved_field_refs: list[dict[str, Any]] = Field(default_factory=list)
     untraced_columns: list[str] = Field(default_factory=list)
+    identifier_conflicts: list[str] = Field(default_factory=list)
     dangling_relationships: list[str] = Field(default_factory=list)
 
 

@@ -59,6 +59,14 @@ describe('coverageRows', () => {
     expect(clean.find((r) => r.key === 'columns')!.gapLabel).toBeNull()
   })
 
+  it('warns about Fabric identity conflicts that are omitted from the graph', () => {
+    const rows = coverageRows({ columns_total: 2, columns_traced: 2, identifier_conflicts: ['source.demo.orders: ID / id'] })
+    const columns = rows.find((row) => row.key === 'columns')!
+    expect(columns.gap).toBe(1)
+    expect(columns.gapLabel).toContain('1 identifier conflict')
+    expect(columns.gapLabel).toContain('stitch doctor --untraced')
+  })
+
   it('survives a graph with no coverage block at all', () => {
     const empty = coverageRows(undefined)
     expect(empty).toHaveLength(3)

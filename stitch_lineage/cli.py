@@ -420,6 +420,12 @@ def _print_coverage(
         "dbt column lineage",
         f"{coverage.columns_traced}/{coverage.columns_total} columns traced{suffix}",
     )
+    if coverage.identifier_conflicts:
+        console.print(
+            f"warning: {len(coverage.identifier_conflicts)} Fabric identifier conflicts omitted "
+            "from lineage -> stitch doctor --untraced",
+            soft_wrap=True,
+        )
     uncompiled_warning = _uncompiled_models_warning(
         coverage.models_compiled, coverage.models_uncompiled
     )
@@ -450,7 +456,8 @@ def _print_coverage(
     if coverage.unverified_field_count:
         console.print(
             f"warning: {coverage.unverified_field_count} Metabase fields left unbound -- "
-            "their dbt model has no column inventory (run 'dbt docs generate')",
+            "exact dbt columns could not be verified "
+            "(check identifiers and run 'dbt docs generate')",
             soft_wrap=True,
         )
 
@@ -552,6 +559,7 @@ def _run_build(
             "columns_total": dbt_res.columns_total,
             "columns_inferred": dbt_res.columns_inferred,
             "untraced_columns": dbt_res.untraced_columns,
+            "identifier_conflicts": dbt_res.identifier_conflicts,
             "dangling_relationships": dbt_res.dangling_relationships,
             "seed_snapshot_dependencies": dbt_res.seed_snapshot_dependencies,
             "models_compiled": dbt_res.models_compiled,
@@ -712,7 +720,9 @@ def _run_build(
     console.print(f"wrote {graph_path} ({len(nodes)} nodes, {len(edges)} edges)")
     _print_coverage(graph.coverage, metabase_side, case_mismatch_count, bindings_total)
     _print_type_sources(type_res)
-    if previous is not None:
+    if previous is not None and not (
+        previous.coverage.identifier_conflicts or graph.coverage.identifier_conflicts
+    ):
         summary = format_build_summary(*impact_from_graphs(previous, graph))
         if summary:
             console.print(summary, soft_wrap=True)
@@ -993,12 +1003,23 @@ def impact(
             _fail(
                 "--column queries the current graph; it takes no baseline (drop --base/--base-file)"
             )
-        _impact_column(_read_graph_or_fail(graph_path), graph_path, column, json_output)
+        graph = _read_graph_or_fail(graph_path)
+        if graph.coverage.identifier_conflicts:
+            err_console.print(
+                "warning: Fabric identifier conflicts may hide downstream lineage; "
+                "run stitch doctor --untraced"
+            )
+        _impact_column(graph, graph_path, column, json_output)
         return
     if json_output:
         _fail("--json requires --column; the diff path uses --format json")
     candidate = _read_graph_or_fail(graph_path)
     baseline = _impact_baseline(base, base_file, graph_path)
+    if baseline.coverage.identifier_conflicts or candidate.coverage.identifier_conflicts:
+        _fail(
+            "cannot safely diff graphs with Fabric identifier conflicts -- "
+            "resolve conflicts (stitch doctor --untraced) and rebuild"
+        )
     diff, report = impact_from_graphs(baseline, candidate)
     if output_format == "json":
         payload = impact_json(diff, report, baseline).model_dump(mode="json")
@@ -1222,8 +1243,12 @@ def _mend_plan(
         baseline = _impact_baseline(base, base_file, graph_path, note=note)
         progress.update(read_task, completed=2)
 
+        if baseline.coverage.identifier_conflicts or candidate.coverage.identifier_conflicts:
+            _fail("Mend cannot safely plan with Fabric identifier conflicts; resolve and rebuild")
         diff_task = progress.add_task("diffing against the baseline", total=1)
         diff, _report = impact_from_graphs(baseline, candidate)
+        if set(diff.removed) & set(diff.added):
+            _fail("Mend cannot safely repair a Fabric case-only rename; repair manually")
         progress.update(diff_task, completed=1)
 
         client = None if use_cache else _metabase_client(cfg, cache_dir=out_dir / "cache")
@@ -1597,6 +1622,8 @@ def _print_untraced(graph: Graph) -> None:
     by cluster size because these gaps share causes -- one undocumented upstream
     takes its whole downstream subtree with it, so the top row is usually one fix.
     """
+    if graph.coverage.identifier_conflicts:
+        _print_list("Fabric identifier conflicts", graph.coverage.identifier_conflicts)
     untraced = graph.coverage.untraced_columns
     console.print(f"untraced columns ({len(untraced)}):")
     if not untraced:

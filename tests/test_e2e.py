@@ -818,7 +818,17 @@ def test_fabric_build_traces_tsql_through_native_card(project):
             "[created_at] AS created_time FROM [analytics].[raw].[raw_payments]"
         )
 
+    def fabric_catalog(catalog):
+        for entries in (catalog["nodes"], catalog["sources"]):
+            for entry in entries.values():
+                for key in ("database", "schema", "name"):
+                    entry["metadata"][key] = entry["metadata"][key].lower()
+                for column in entry["columns"].values():
+                    if column["name"].isupper():
+                        column["name"] = column["name"].lower()
+
     _edit_json(project / "target" / "manifest.json", fabric_manifest)
+    _edit_json(project / "target" / "catalog.json", fabric_catalog)
     with responses.RequestsMock() as rsps:
         for path, fixture in MB_ENDPOINTS:
             payload = json.loads((FIXTURES / "metabase" / f"{fixture}.json").read_text())
@@ -828,6 +838,7 @@ def test_fabric_build_traces_tsql_through_native_card(project):
                 for database in payload["data"]:
                     if database["id"] == 2:
                         database["engine"] = "sqlserver"
+                        database["details"] = {"db": "analytics"}
             elif fixture == "cards":
                 payload.append(
                     {

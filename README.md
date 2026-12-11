@@ -412,7 +412,15 @@ Run `dbt docs generate` with your existing Fabric target, then `stitch build` (o
 above). T-SQL column projections, star expansion, inferred types, and native card lineage follow
 the same partial-resolution rules as Snowflake. The graph marks Fabric sources separately from
 dbt-managed models. Native queries are resolved against the selected Metabase database's synced
-metadata, not across separate warehouse connections; unsupported SQL remains a trace gap.
+metadata, not across separate warehouse connections. Three-part T-SQL names must identify
+the actual database reported by Metabase (not its display name or the dbt target); unknown
+or foreign warehouse names remain coverage gaps. Fabric identifiers are matched exactly to
+respect the default case-sensitive collation. Case-distinct relation/column names that
+Stitch cannot safely represent with its existing graph IDs are omitted and reported as
+identifier conflicts (`stitch doctor --untraced`) rather than merged. Graph diffs and
+Mend refuse ambiguous snapshots; a case-only column rename is reported as breaking, and
+requires manual repair. Case-insensitive Fabric deployments may leave case-only matches
+unresolved rather than risk incorrect lineage.
 This supports Fabric's [T-SQL Warehouse/SQL analytics endpoint](https://learn.microsoft.com/en-us/fabric/data-warehouse/tsql-surface-area),
 not Power BI semantic-model lineage, Spark notebooks, or direct OneLake inspection.
 An existing Snowflake project requires no changes.

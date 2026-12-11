@@ -78,7 +78,8 @@ def bind(
     case-only difference stays exact with evidence {"case_mismatch": true} and counts
     toward case_mismatch_count. When the mb column differs from a dbt column only by
     underscores/case -> confidence fuzzy with evidence; ambiguous or missing columns
-    bind nothing. Never binds across tables. Traps handled explicitly: Snowflake
+    bind nothing. Fabric physical identifiers instead require exact case, with no
+    fuzzy fallback. Never binds across tables. Traps handled explicitly: Snowflake
     uppercase unquoted identifiers, Metabase display name != dbt database name (the
     map), multiple Metabase connections to one warehouse (multiple map entries).
 
@@ -112,6 +113,8 @@ def bind(
         mappings[_fold(entry[0])] = (entry[1], prefix or "")
 
     relations: dict[tuple[str, str, str], Node] = {}
+    fabric_relations: dict[tuple[str, str, str], list[Node]] = {}
+    fabric_columns: dict[str, dict[str, list[Node]]] = {}
     columns_by_model: dict[str, dict[str, Node]] = {}
     model_ids: list[str] = []
     excluded: set[str] = set()
@@ -122,11 +125,17 @@ def bind(
                 model_ids.append(node.node_id)
                 if _is_excluded(node, excluded_packages, excluded_patterns):
                     excluded.add(node.node_id)
-            key = (_fold(node.database), _fold(node.schema_), _fold(node.table or node.name))
-            relations.setdefault(key, node)
+            if node.properties.get("warehouse") == "fabric":
+                key = (node.database or "", node.schema_ or "", node.table or node.name)
+                fabric_relations.setdefault(key, []).append(node)
+            else:
+                key = (_fold(node.database), _fold(node.schema_), _fold(node.table or node.name))
+                relations.setdefault(key, node)
         elif node.node_type is NodeType.COLUMN and "::" in node.node_id:
             owner = node.node_id.rpartition("::")[0]
             columns_by_model.setdefault(owner, {})[_fold(node.column or node.name)] = node
+            spelling = node.properties.get("warehouse_name") or node.column or node.name
+            fabric_columns.setdefault(owner, {}).setdefault(spelling, []).append(node)
 
     edges: list[Edge] = []
     bound: set[str] = set()
@@ -139,12 +148,23 @@ def bind(
             continue
         dbt_database, table_prefix = mapping
         db_schema = (_fold(dbt_database), _fold(field.schema_))
+        exact_db_schema = (dbt_database, field.schema_ or "")
+        fabric_matches = fabric_relations.get((*exact_db_schema, field.table), [])
         rel = relations.get((*db_schema, _fold(field.table)))
         stripped_prefix = None
-        if rel is None and table_prefix:
+        if not fabric_matches and rel is None and table_prefix:
+            fabric_matches = fabric_relations.get(
+                (*exact_db_schema, table_prefix + field.table), []
+            )
             rel = relations.get((*db_schema, _fold(table_prefix) + _fold(field.table)))
-            if rel is not None:
+            if rel is not None or fabric_matches:
                 stripped_prefix = table_prefix
+        # A Fabric physical relation is only identified by its exact spelling;
+        # even a unique folded candidate may represent a completely different table.
+        if fabric_matches:
+            if len(fabric_matches) != 1 or rel is not None:
+                continue
+            rel = fabric_matches[0]
         if rel is None:
             continue
         if rel.node_type is NodeType.MODEL:
@@ -163,6 +183,25 @@ def bind(
         if stripped_prefix:
             evidence["table_prefix_stripped"] = stripped_prefix
         model_columns = columns_by_model.get(rel.node_id)
+
+        if rel.properties.get("warehouse") == "fabric":
+            candidates = fabric_columns.get(rel.node_id, {}).get(field.column, [])
+            if len(candidates) != 1:
+                # Do not fall back to case-folded or underscore matches in the
+                # case-sensitive warehouse. The field's exact endpoint is unknown.
+                unverified += 1
+                continue
+            from_id = candidates[0].node_id
+            edges.append(
+                Edge(
+                    from_=from_id,
+                    to=field.node_id,
+                    edge_type=EdgeType.BINDS_TO,
+                    confidence=Confidence.EXACT,
+                    evidence=evidence,
+                )
+            )
+            continue
 
         if model_columns is None:
             # no column inventory to verify against -- never fabricate an exact edge

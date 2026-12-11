@@ -93,6 +93,16 @@ class MendRuntime:
                 "'stitch doctor' before reviewing repairs.",
                 503,
             ) from exc
+        if baseline.coverage.identifier_conflicts or current.coverage.identifier_conflicts:
+            raise MendReviewError(
+                "Mend cannot safely plan with Fabric identifier conflicts; resolve and rebuild.",
+                503,
+            )
+        diff = diff_columns(baseline, current)
+        if set(diff.removed) & set(diff.added):
+            raise MendReviewError(
+                "Mend cannot safely repair a Fabric case-only rename; repair manually.", 503
+            )
         return cfg, baseline, current, fingerprint
 
     def _connected(self, cfg: StitchConfig):
