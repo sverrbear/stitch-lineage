@@ -7,7 +7,7 @@ from typing import Any
 
 import sqlglot
 from pydantic import BaseModel, Field
-from sqlglot import exp
+from sqlglot import Dialect, exp
 from sqlglot.errors import SqlglotError
 from sqlglot.lineage import lineage as _sqlglot_lineage
 from sqlglot.optimizer.annotate_types import annotate_types as _sqlglot_annotate_types
@@ -23,8 +23,8 @@ from stitch_lineage.graph.schema import (
     NodeType,
     column_node_id,
 )
+from stitch_lineage.resolve.dialects import dbt_dialect
 
-_DIALECT = "snowflake"
 _REF_RE = re.compile(r"ref\(\s*(?:['\"][^'\"]+['\"]\s*,\s*)?['\"]([^'\"]+)['\"]")
 _FK_EXPRESSION_RE = re.compile(r"^\s*(?P<target>[^()]+?)\s*\(\s*(?P<column>[^()]+?)\s*\)\s*$")
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
@@ -225,7 +225,7 @@ def resolve_dbt(
         graph, so those dependencies carry no edge and are counted in
         seed_snapshot_dependencies instead of vanishing silently.
       * `feeds` edges (upstream column -> downstream column) via sqlglot.lineage over
-        each model's compiled_code, dialect="snowflake", schema-qualified from the
+        each model's compiled_code, in the manifest adapter's dialect, schema-qualified from the
         catalog, falling back to manifest columns for relations the catalog is missing
         (a dev catalog only holds what that developer built). Plain projections/renames
         -> confidence exact; expressions -> parsed (one edge per input column);
@@ -268,7 +268,8 @@ def resolve_dbt(
     mapping, manifest_sourced = _sqlglot_schema(models, sources, catalog_specs, catalog)
     # built once and then updated in place as model column sets resolve: sqlglot would
     # otherwise re-normalize every relation on every lineage call
-    schema_mapping = MappingSchema(mapping, dialect=_DIALECT)
+    dialect = dbt_dialect(manifest)
+    schema_mapping = MappingSchema(mapping, dialect=dialect)
     column_specs, inferred_by_uid = _column_specs(
         models, sources, catalog, catalog_specs, schema_mapping, infer_types
     )
@@ -283,6 +284,11 @@ def resolve_dbt(
     column_nodes = _column_nodes(
         models, sources, column_specs, _catalogued_relations(catalog), traces, fed
     )
+    # Source badges distinguish Fabric from legacy Snowflake graphs, including columns.
+    if dialect == "tsql":
+        for node in entity_nodes + column_nodes:
+            if node.node_id.startswith("source."):
+                node.properties["warehouse"] = "fabric"
     relates, dangling = _relates_to_edges(
         manifest_nodes, models, column_specs, tuple(fk_meta_keys), cardinality_meta_key
     )
@@ -466,14 +472,15 @@ def _projected_columns(
     if not compiled.strip():
         return None
     try:
-        parsed = sqlglot.parse_one(compiled, dialect=_DIALECT)
+        parsed = sqlglot.parse_one(compiled, dialect=schema_mapping.dialect)
         if not isinstance(parsed, exp.Query):
             return None
         spelled = _sql_output_spellings(parsed)
+        quoted = _quoted_output_names(parsed)
         qualified = _sqlglot_qualify(
             parsed,
             schema=schema_mapping,
-            dialect=_DIALECT,
+            dialect=schema_mapping.dialect,
             validate_qualify_columns=False,
             identify=False,
         )
@@ -481,12 +488,41 @@ def _projected_columns(
         inferred = _inferred_types(qualified, schema_mapping) if infer_types else {}
     except SqlglotError:
         return None
-    if not names or not all(_is_usable_output_name(name) for name in names):
+    # Bracket-quoted Fabric identifiers may contain spaces or punctuation. Only
+    # accept nonstandard names when the AST actually identifies a named column or
+    # alias, not an unnamed literal/expression for which sqlglot invented a name.
+    named: set[str] = set()
+    if schema_mapping.dialect == Dialect.get_or_raise("tsql"):
+        named = quoted | _quoted_output_names(qualified, columns_only=True)
+    if not names or not all(
+        _is_usable_output_name(name) or name.lower() in named for name in names
+    ):
         return None
     deduped: dict[str, str] = {}
     for name in names:
         deduped.setdefault(name.lower(), name)
     return list(deduped.values()), spelled, inferred
+
+
+def _quoted_output_names(parsed: exp.Expression, *, columns_only: bool = False) -> set[str]:
+    select = parsed if isinstance(parsed, exp.Select) else parsed.find(exp.Select)
+    if select is None:
+        return set()
+    names = set()
+    for projection in select.expressions:
+        if columns_only and not isinstance(projection.unalias(), exp.Column):
+            continue
+        identifier = (
+            projection.args.get("alias") if isinstance(projection, exp.Alias) else projection.this
+        )
+        if (
+            isinstance(identifier, exp.Identifier)
+            and identifier.quoted
+            and _is_real_column(identifier.name)
+            and not _GENERATED_ALIAS_RE.match(identifier.name)
+        ):
+            names.add(identifier.name.lower())
+    return names
 
 
 def _inferred_types(qualified: exp.Expression, schema_mapping: MappingSchema) -> dict[str, str]:
@@ -502,7 +538,9 @@ def _inferred_types(qualified: exp.Expression, schema_mapping: MappingSchema) ->
     which is why this source ranks last and is labelled `inferred` in the app.
     """
     try:
-        annotated = _sqlglot_annotate_types(qualified, schema=schema_mapping, dialect=_DIALECT)
+        annotated = _sqlglot_annotate_types(
+            qualified, schema=schema_mapping, dialect=schema_mapping.dialect
+        )
     except SqlglotError:
         return {}
     select = annotated if isinstance(annotated, exp.Select) else annotated.find(exp.Select)
@@ -517,7 +555,7 @@ def _inferred_types(qualified: exp.Expression, schema_mapping: MappingSchema) ->
         if data_type.this in (exp.DataType.Type.UNKNOWN, exp.DataType.Type.NULL):
             continue
         try:
-            types.setdefault(name.lower(), data_type.sql(dialect=_DIALECT))
+            types.setdefault(name.lower(), data_type.sql(dialect=schema_mapping.dialect))
         except SqlglotError:
             continue
     return types
@@ -550,7 +588,7 @@ def _sql_output_spellings(parsed: exp.Expression) -> dict[str, str]:
     }
 
 
-def _star_projection_sql(parsed: exp.Expression) -> str:
+def _star_projection_sql(parsed: exp.Expression, dialect: Dialect) -> str:
     """The first star projection as written (`o.*`, `*`), or "*" if none is found."""
     select = parsed if isinstance(parsed, exp.Select) else parsed.find(exp.Select)
     if select is not None:
@@ -558,7 +596,7 @@ def _star_projection_sql(parsed: exp.Expression) -> str:
             if isinstance(projection, exp.Star) or (
                 isinstance(projection, exp.Column) and isinstance(projection.this, exp.Star)
             ):
-                return projection.sql(dialect=_DIALECT)
+                return projection.sql(dialect=dialect)
     return "*"
 
 
@@ -720,7 +758,14 @@ def _update_relation(
         return
     try:
         schema_mapping.add_table(
-            ".".join(str(part) for part in parts), columns, dialect=_DIALECT, match_depth=False
+            exp.Table(
+                this=exp.to_identifier(parts[-1]),
+                db=exp.to_identifier(parts[-2]),
+                catalog=exp.to_identifier(parts[0]) if len(parts) == 3 else None,
+            ),
+            columns,
+            dialect=schema_mapping.dialect,
+            match_depth=False,
         )
     except SqlglotError:
         return
@@ -1025,7 +1070,7 @@ def _leaf_columns(
         upstream_uid = relation_map.get(key)
         if upstream_uid is None:
             continue
-        column = node.name.rpartition(".")[2]
+        column = exp.to_column(node.name).name
         # sqlglot emits a leaf literally named "*" when a `select *` branch reads a
         # table absent from the catalog schema -- a phantom "{uid}::*" endpoint, not
         # a real column. Skip it; the downstream column goes untraced instead.
@@ -1093,7 +1138,7 @@ def _no_leaf_reason(
             table = node.source
             key = (table.catalog.lower(), table.db.lower(), table.name.lower())
             upstream_uid = relation_map.get(key)
-            column = node.name.rpartition(".")[2]
+            column = exp.to_column(node.name).name
             if upstream_uid is None:
                 saw_foreign_table = True
             elif not _is_real_column(column):
@@ -1152,6 +1197,7 @@ def _defined_as(
     models: dict[str, Any],
     sources: dict[str, Any],
     column_specs: dict[str, dict[str, dict[str, Any]]],
+    dialect: Dialect,
 ) -> tuple[DefinedAs | None, tuple[str, str] | None]:
     """(the column's defining projection, the single upstream column it reads).
 
@@ -1195,13 +1241,13 @@ def _defined_as(
         return (
             DefinedAs(
                 kind="passthrough",
-                sql=_truncate_sql(inner.sql(dialect=_DIALECT)),
+                sql=_truncate_sql(inner.sql(dialect=dialect)),
                 upstream=upstream,
             ),
             ref,
         )
     # an expression is its own origin, so it needs no link even when it reads one column
-    return DefinedAs(kind="expression", sql=_truncate_sql(inner.sql(dialect=_DIALECT))), None
+    return DefinedAs(kind="expression", sql=_truncate_sql(inner.sql(dialect=dialect))), None
 
 
 def _column_origin(
@@ -1336,13 +1382,13 @@ def _model_feeds_edges(
     if not compiled:
         return [], all_untraced(TraceReason.NO_COMPILED_CODE)
     try:
-        parsed = sqlglot.parse_one(compiled, dialect=_DIALECT)
+        parsed = sqlglot.parse_one(compiled, dialect=schema_mapping.dialect)
     except SqlglotError:
         return [], all_untraced(TraceReason.UNPARSEABLE_SQL)
     has_star = _has_projection_star(parsed)
     projections = _output_projections(parsed)
     explicit_outputs = set(projections)
-    star_sql = _star_projection_sql(parsed) if has_star else "*"
+    star_sql = _star_projection_sql(parsed, schema_mapping.dialect) if has_star else "*"
     foreign_relations = _foreign_relations(parsed, relation_map)
     deps = [
         dep
@@ -1356,7 +1402,7 @@ def _model_feeds_edges(
         target_id = column_node_id(uid, spec["name"])
         try:
             root = _sqlglot_lineage(
-                spec["name"], parsed.copy(), schema=schema_mapping, dialect=_DIALECT
+                spec["name"], parsed.copy(), schema=schema_mapping, dialect=schema_mapping.dialect
             )
         except SqlglotError:
             fallback = (
@@ -1369,7 +1415,15 @@ def _model_feeds_edges(
             # schema.yml claim about a column the SQL never projects.
             traces[target_id] = ColumnTrace(
                 defined_as=_defined_as(
-                    lower, projections, star_sql, has_star, [], models, sources, column_specs
+                    lower,
+                    projections,
+                    star_sql,
+                    has_star,
+                    [],
+                    models,
+                    sources,
+                    column_specs,
+                    schema_mapping.dialect,
                 )[0],
                 reason=None
                 if fallback
@@ -1389,7 +1443,15 @@ def _model_feeds_edges(
         # turn the remaining input into a claimed sole upstream or definition origin.
         definition_leaves = [] if missing_columns else leaves
         defined_as, upstream_ref = _defined_as(
-            lower, projections, star_sql, has_star, definition_leaves, models, sources, column_specs
+            lower,
+            projections,
+            star_sql,
+            has_star,
+            definition_leaves,
+            models,
+            sources,
+            column_specs,
+            schema_mapping.dialect,
         )
         if not leaves:
             traces[target_id] = ColumnTrace(
@@ -1401,7 +1463,7 @@ def _model_feeds_edges(
         confidence = Confidence.EXACT if _is_plain_projection(root) else Confidence.PARSED
         evidence = {
             "source": "sqlglot.lineage",
-            "sql": root.expression.sql(dialect=_DIALECT),
+            "sql": root.expression.sql(dialect=schema_mapping.dialect),
         }
         star_expanded = has_star and lower not in explicit_outputs
         for upstream_uid, leaf_column in dict.fromkeys(leaves):

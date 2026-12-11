@@ -378,3 +378,21 @@ def test_mbql_card_sourcing_a_native_card_inherits_parsed_confidence(instance):
     inherited = consumed_edge(resolution, 712, 102)
     assert inherited.evidence == {"via": "card__601"}
     assert inherited.confidence == Confidence.PARSED
+
+
+@pytest.mark.parametrize("engine", ["sqlserver", "mssql", "fabric"])
+def test_fabric_native_sql_top_and_bracket_identifiers(instance, engine):
+    metadata = dict(instance.database_metadata[2], engine=engine)
+    query = (
+        "SELECT TOP (5) [order_id], ISNULL([order_total], 0) AS revenue "
+        "FROM [analytics].[marts].[fct_orders] "
+        "WHERE 1 = 1 [[ AND [created_at] >= {{since}} ]]"
+    )
+    result = _resolve(
+        instance,
+        [_native_card(900, query, {"since": {"type": "date"}}), _native_stage_card(901, query)],
+        database_metadata={2: metadata},
+    )
+    for card_id in (900, 901):
+        assert set(consumed_by(result, card_id)) == {mb_field_node_id(i) for i in (100, 102, 103)}
+        assert not problems(result, card_id)

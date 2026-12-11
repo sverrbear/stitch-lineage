@@ -18,6 +18,7 @@ from stitch_lineage.graph.schema import (
     mb_field_node_id,
 )
 from stitch_lineage.payloads import MetabasePayload
+from stitch_lineage.resolve.dialects import metabase_dialect
 from stitch_lineage.resolve.native_sql import (
     NativeResolution,
     Snippets,
@@ -499,7 +500,7 @@ def resolve_metabase(
         transitively, cycle-guarded with a visited set. Native SQL cards (legacy type
         "native", MBQL 5 first stage mbql.stage/native) resolve through
         resolve.native_sql: template tags are substituted, sqlglot parses the result
-        with the Snowflake dialect, and every column landing on a table Metabase knows
+        with the connection engine's dialect, and every column landing on a table Metabase knows
         becomes a `consumed_by` edge at confidence `parsed`. A field named by a field
         filter tag is exact -- that is a field id, not a parse. The edges are the same
         shape MBQL produces, so lineage composes through the existing binds_to hop
@@ -536,6 +537,11 @@ def resolve_metabase(
 
     db_names = {
         db.get("id"): str(db.get("name", "")) for db in payload.databases if isinstance(db, dict)
+    }
+    engines = {db.get("id"): db.get("engine") for db in payload.databases}
+    native_dialects = {
+        db_id: metabase_dialect(metadata.get("engine") or engines.get(db_id))
+        for db_id, metadata in payload.database_metadata.items()
     }
     fields_by_id: dict[int, dict[str, Any]] = {}
     table_columns: dict[int, dict[str, int]] = {}
@@ -638,6 +644,7 @@ def resolve_metabase(
                 template_tags,
                 snippets,
                 native_index.get(dataset_query.get("database")),
+                dialect=native_dialects.get(dataset_query.get("database"), "snowflake"),
             )
             natives[card_id] = native
             walk.upstream_cards.extend(native.upstream_cards)

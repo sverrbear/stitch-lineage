@@ -16,6 +16,7 @@ import { copy } from '../copy'
 
 export const DBT_ORANGE = '#FF694B'
 export const SNOWFLAKE_BLUE = '#29B5E8'
+export const FABRIC_GREEN = '#0F9D77'
 export const METABASE_BLUE = '#509EE3'
 
 interface MarkProps {
@@ -95,9 +96,15 @@ export function MetabaseMark({ size, color = METABASE_BLUE, className }: MarkPro
   )
 }
 
+/** Fabric warehouse source. A database glyph, not a claim of dbt ownership. */
+export function FabricMark({ size, color = FABRIC_GREEN, className }: MarkProps) {
+  return <Mark path="M12 2C6.5 2 2 4 2 7v10c0 3 4.5 5 10 5s10-2 10-5V7c0-3-4.5-5-10-5Zm0 2c4.6 0 8 1.6 8 3s-3.4 3-8 3-8-1.6-8-3 3.4-3 8-3ZM4 10c1.9 1.3 4.8 2 8 2s6.1-.7 8-2v3c0 1.4-3.4 3-8 3s-8-1.6-8-3Zm0 6c1.9 1.3 4.8 2 8 2s6.1-.7 8-2v1c0 1.4-3.4 3-8 3s-8-1.6-8-3Z" label={copy.badges.fabric} size={size} color={color} className={className} />
+}
+
 const MARK: Record<Manager, (props: MarkProps) => ReactElement> = {
   dbt: DbtMark,
   snowflake: SnowflakeMark,
+  fabric: FabricMark,
   metabase: MetabaseMark,
 }
 
@@ -111,13 +118,15 @@ const MARK: Record<Manager, (props: MarkProps) => ReactElement> = {
 export function ManagerBadge({
   nodeType,
   nodeId,
+  warehouse,
   size = 14,
 }: {
   nodeType: NodeType
   nodeId?: string
+  warehouse?: unknown
   size?: number
 }) {
-  const Chosen = MARK[managerOf(nodeType, nodeId)]
+  const Chosen = MARK[managerOf(nodeType, nodeId, warehouse)]
   return <Chosen size={size} />
 }
 
@@ -126,10 +135,10 @@ export function NodeBadge({
   node,
   size = 14,
 }: {
-  node: Pick<GraphNode, 'node_type' | 'node_id'>
+  node: Pick<GraphNode, 'node_type' | 'node_id'> & Partial<Pick<GraphNode, 'properties'>>
   size?: number
 }) {
-  return <ManagerBadge nodeType={node.node_type} nodeId={node.node_id} size={size} />
+  return <ManagerBadge nodeType={node.node_type} nodeId={node.node_id} warehouse={node.properties?.warehouse} size={size} />
 }
 
 // NODE_TYPE_NAME and managerOf live in lib/present with the rest of the naming rules.

@@ -1811,3 +1811,65 @@ def test_a_relationships_test_carries_the_arity_written_beside_it():
         (edge,) = _edges(resolve_dbt(manifest, {}), EdgeType.RELATES_TO)
         assert edge.confidence == Confidence.VALIDATED
         assert edge.evidence["relationship_type"] == cardinality
+
+
+def test_fabric_tsql_lineage_and_projection_inventory():
+    source_id = "source.demo.raw.orders"
+    model = _model(
+        "stg_orders",
+        compiled=(
+            "SELECT TOP (10) [Order ID] AS [Order Key], "
+            "CAST(ISNULL([Amount], 0) AS decimal(12, 2)) AS NetAmount "
+            "FROM [Sales Warehouse].[dbo].[Raw Orders]"
+        ),
+        deps=[source_id],
+    )
+    model["database"] = "Sales Warehouse"
+    downstream = _model(
+        "mart_orders",
+        compiled="SELECT * FROM [Sales Warehouse].[marts].[stg_orders]",
+        deps=[model["unique_id"]],
+    )
+    downstream["database"] = "Sales Warehouse"
+    manifest = {
+        "metadata": {"adapter_type": "fabric"},
+        "nodes": {m["unique_id"]: m for m in (downstream, model)},
+        "sources": {
+            source_id: {
+                "name": "orders",
+                "identifier": "Raw Orders",
+                "database": "Sales Warehouse",
+                "schema": "dbo",
+                "columns": {name: _column(name) for name in ("Order ID", "Amount")},
+            }
+        },
+    }
+    catalog = {
+        "sources": {
+            source_id: {
+                "metadata": {"database": "Sales Warehouse", "schema": "dbo", "name": "Raw Orders"},
+                "columns": {
+                    "Order ID": {"name": "Order ID", "type": "int"},
+                    "Amount": {"name": "Amount", "type": "decimal(10,2)"},
+                },
+            }
+        },
+        "nodes": {},
+    }
+    result = resolve_dbt(manifest, catalog, infer_types=True)
+    stage = model["unique_id"]
+    mart = downstream["unique_id"]
+    assert _edge_pairs(result, EdgeType.FEEDS) == {
+        (f"{source_id}::order id", f"{stage}::order key"),
+        (f"{source_id}::amount", f"{stage}::netamount"),
+        (f"{stage}::order key", f"{mart}::order key"),
+        (f"{stage}::netamount", f"{mart}::netamount"),
+    }
+    assert result.columns_traced == result.columns_total == 4
+    assert _node(result, f"{stage}::order key").name == "Order Key"
+    assert _node(result, f"{stage}::netamount").properties["defined_as"]["sql"] == (
+        "CAST(ISNULL([Amount], 0) AS NUMERIC(12, 2))"
+    )
+    assert result.inferred_types[f"{stage}::netamount"] == "NUMERIC(12, 2)"
+    assert _node(result, source_id).properties["warehouse"] == "fabric"
+    assert _node(result, f"{source_id}::order id").properties["warehouse"] == "fabric"

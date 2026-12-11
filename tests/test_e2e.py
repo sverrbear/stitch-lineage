@@ -806,3 +806,63 @@ def test_committed_impact_baseline_follows_config_repository(
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["removed"] == [ORDER_TOTAL]
     assert "baseline: graph.json committed at main:.stitch/graph.json" in result.stderr
+
+
+def test_fabric_build_traces_tsql_through_native_card(project):
+    def fabric_manifest(manifest):
+        manifest["metadata"]["adapter_type"] = "fabric"
+        stage = manifest["nodes"]["model.demo.stg_payments"]
+        stage["compiled_code"] = (
+            "SELECT TOP (100) [id] AS payment_id, [user_id], "
+            "ISNULL([amount], 0) * [fx_rate] AS amount_usd, [country_code], "
+            "[created_at] AS created_time FROM [analytics].[raw].[raw_payments]"
+        )
+
+    _edit_json(project / "target" / "manifest.json", fabric_manifest)
+    with responses.RequestsMock() as rsps:
+        for path, fixture in MB_ENDPOINTS:
+            payload = json.loads((FIXTURES / "metabase" / f"{fixture}.json").read_text())
+            if fixture == "database_metadata_2":
+                payload["engine"] = "sqlserver"
+            elif fixture == "databases":
+                for database in payload["data"]:
+                    if database["id"] == 2:
+                        database["engine"] = "sqlserver"
+            elif fixture == "cards":
+                payload.append(
+                    {
+                        "id": 999,
+                        "name": "Top orders",
+                        "dataset_query": {
+                            "type": "native",
+                            "database": 2,
+                            "native": {
+                                "query": (
+                                    "SELECT TOP (10) [order_total] "
+                                    "FROM [analytics].[marts].[fct_orders]"
+                                )
+                            },
+                        },
+                    }
+                )
+            rsps.add(responses.GET, f"{MB_URL}{path}", json=payload)
+        result = runner.invoke(app, ["build", "--infer-types"])
+    assert result.exit_code == 0, result.output
+    graph = _graph(project)
+    edges = {(e.from_, e.to, e.edge_type.value) for e in graph.edges}
+    assert {
+        ("source.demo.app.raw_payments::amount", AMOUNT_USD, "feeds"),
+        (AMOUNT_USD, ORDER_TOTAL, "feeds"),
+        (ORDER_TOTAL, "mb_field::102", "binds_to"),
+        ("mb_field::102", "mb_card::999", "consumed_by"),
+    } <= edges
+    assert graph.coverage.native_cards_resolved >= 1
+    assert (
+        next(n for n in graph.nodes if n.node_id == "source.demo.app.raw_payments").properties[
+            "warehouse"
+        ]
+        == "fabric"
+    )
+    result = runner.invoke(app, ["impact", "--column", "stg_payments.amount_usd"])
+    assert result.exit_code == 0, result.output
+    assert "Top orders" in plain(result.output)

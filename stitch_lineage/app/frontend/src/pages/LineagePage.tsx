@@ -96,6 +96,7 @@ const edgeTypes = { lineage: LineageRoutedEdge }
 export function LineagePage({ nodeId, grain, embedded = false }: { nodeId: string; grain: Grain; embedded?: boolean }) {
   const Page = embedded ? 'section' : 'main'
   const { index, consequence } = useStitch()
+  const fabric = useMemo(() => [...index.nodesById.values()].some((node) => node.properties?.warehouse === 'fabric'), [index])
   const root = index.nodesById.get(nodeId)
   const impact = consequence.of(nodeId)
   const rootContext = root ? nodeContext(index, root) : null
@@ -228,7 +229,7 @@ export function LineagePage({ nodeId, grain, embedded = false }: { nodeId: strin
         </ReactFlow>
         {tip && <div className="edge-tooltip" style={{ left: tip.x + 12, top: tip.y + 12 }}>{tip.text}</div>}
       </div>
-      <GraphLegend />
+      <GraphLegend fabric={fabric} />
     </Page>
   )
 }

@@ -20,8 +20,6 @@ from sqlglot.optimizer.qualify import qualify as _sqlglot_qualify
 from sqlglot.optimizer.scope import traverse_scope
 from sqlglot.schema import MappingSchema
 
-_DIALECT = "snowflake"
-
 # Metabase's template-tag syntax. `{{...}}` and `[[...]]` never nest in a valid card,
 # so a non-greedy single pass over each is the whole grammar.
 _TAG_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
@@ -142,6 +140,8 @@ def resolve_native_sql(
     template_tags: dict[str, Any],
     snippets: Snippets,
     index: TableIndex | None,
+    *,
+    dialect: str = "snowflake",
 ) -> NativeResolution:
     """Resolve one native card's SQL to the mb_fields it consumes.
 
@@ -187,7 +187,7 @@ def resolve_native_sql(
         result.problems.append({"ref": None, "reason": "native card's database is not in scope"})
         return result
     try:
-        parsed = sqlglot.parse_one(sql, dialect=_DIALECT)
+        parsed = sqlglot.parse_one(sql, dialect=dialect)
     except SqlglotError as exc:
         result.problems.append(
             {"ref": None, "reason": f"native SQL parse failure: {_error_text(exc)}"}
@@ -206,8 +206,8 @@ def resolve_native_sql(
     try:
         qualified = _sqlglot_qualify(
             parsed,
-            schema=MappingSchema(mapping, dialect=_DIALECT),
-            dialect=_DIALECT,
+            schema=MappingSchema(mapping, dialect=dialect),
+            dialect=dialect,
             validate_qualify_columns=False,
             # a hand-written card outliving a Metabase metadata sync is normal; without
             # this, one column the field map is missing raises and costs the whole card

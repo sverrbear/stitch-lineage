@@ -104,7 +104,7 @@ export const NODE_TYPE_NAME: Record<NodeType, string> = {
 /**
  * Who MANAGES the thing behind a node — the question the badge answers (#187).
  *
- * Not "which system does it live in": a source table lands in Snowflake by something
+ * Not "which system does it live in": a source table lands in the warehouse by something
  * nobody in the dbt repo controls, so a `dbt run` neither creates it nor can change
  * it, and badging it with the same mark as a mart it feeds hid the one distinction a
  * reader is actually asking about. So the warehouse side splits:
@@ -112,7 +112,7 @@ export const NODE_TYPE_NAME: Record<NodeType, string> = {
  * - `dbt` — the dbt pipeline produces it: models, and the seeds and snapshots that
  *   are pipeline output too (they carry no node type of their own today, so they
  *   arrive here as their dependents' upstreams — see resolve/dbt.py).
- * - `snowflake` — a dbt `source`: landed in the warehouse, not managed by dbt. Also
+ * - `snowflake` / `fabric` — a dbt `source`: landed in the warehouse, not managed by dbt. Also
  *   the fallback for a warehouse node whose owner cannot be read, because claiming
  *   dbt manages something we could not identify is the wrong way to be wrong.
  * - `metabase` — the BI side, unchanged.
@@ -120,23 +120,23 @@ export const NODE_TYPE_NAME: Record<NodeType, string> = {
  * A COLUMN inherits its parent table's manager, read off the node id (always
  * `{dbt unique_id}::{column}`) rather than the graph index, so this stays pure and
  * usable from a component with no index in hand. `nodeId` is therefore required in
- * practice for columns; without it a column falls back to `snowflake`.
+ * practice for columns; without it a column falls back to `snowflake` unless Fabric metadata is present.
  */
-export type Manager = 'dbt' | 'snowflake' | 'metabase'
+export type Manager = 'dbt' | 'snowflake' | 'fabric' | 'metabase'
 
-export function managerOf(nodeType: NodeType, nodeId?: string): Manager {
+export function managerOf(nodeType: NodeType, nodeId?: string, warehouse?: unknown): Manager {
   if (nodeType.startsWith('mb_')) return 'metabase'
   if (nodeType === 'model') return 'dbt'
-  if (nodeType === 'source') return 'snowflake'
+  if (nodeType === 'source') return warehouse === 'fabric' ? 'fabric' : 'snowflake'
   // column: whoever manages the table it belongs to
   const owner = nodeId ? modelIdOfColumn(nodeId) : null
   if (owner?.startsWith('model.')) return 'dbt'
-  return 'snowflake'
+  return warehouse === 'fabric' ? 'fabric' : 'snowflake'
 }
 
 /** The same question for a node in hand — the form every call site actually wants. */
-export function managerOfNode(node: Pick<GraphNode, 'node_type' | 'node_id'>): Manager {
-  return managerOf(node.node_type, node.node_id)
+export function managerOfNode(node: Pick<GraphNode, 'node_type' | 'node_id'> & Partial<Pick<GraphNode, 'properties'>>): Manager {
+  return managerOf(node.node_type, node.node_id, node.properties?.warehouse)
 }
 
 /** dbt package of a unique_id: `model.smitten.fct_matches::user_id` -> `smitten`. */
