@@ -22,57 +22,13 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Verify the tag matches the pyproject version
-        run: |
-          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
-          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "::error::tag '${GITHUB_REF_NAME}' does not match pyproject version 'v${version}'"
-            exit 1
-          fi
-
-      - run: python -m pip install build twine
-      - run: python -m build
-
-      # The worst failure mode this package has is publishing a `stitch serve` with no UI:
-      # the frontend dist/ is gitignored and only reaches the wheel because hatchling is told
-      # to treat it as an artifact, so a packaging change can drop it silently and nothing
-      # else would notice until a user installed it. Fail the release instead.
-      - name: Verify the built frontend is inside the wheel
-        run: |
-          wheel=$(ls dist/*.whl)
-          echo "checking $wheel"
-          if ! unzip -l "$wheel" | grep -q 'stitch_lineage/app/frontend/dist/index.html'; then
-            echo "::error::$wheel has no stitch_lineage/app/frontend/dist/index.html -- 'stitch serve' would ship with no UI. Rebuild the frontend (npm run build) and commit dist/ before tagging."
-            unzip -l "$wheel"
-            exit 1
-          fi
-          # index.html alone is a shell: without the hashed bundles the app loads to a blank page
-          assets=$(unzip -l "$wheel" | grep -c 'stitch_lineage/app/frontend/dist/assets/' || true)
-          if [ "$assets" -lt 2 ]; then
-            echo "::error::$wheel carries index.html but only $assets file(s) under dist/assets/ -- the app would not load."
-            exit 1
-          fi
-          echo "frontend files in the wheel:"
-          unzip -l "$wheel" | grep 'stitch_lineage/app/frontend/dist/'
-
-      - name: Check the package metadata renders on PyPI
-        run: twine check dist/*
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: dist/
+    # The same package gate runs on PRs and on release tags.
+    uses: ./.github/workflows/package.yml
 
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/p/stitch-lineage

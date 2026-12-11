@@ -141,12 +141,12 @@ jobs:
       - name: Plan the repair and post the notice
         if: steps.impact.outputs.affected == 'true'
         run: |
-          # shellcheck disable=SC2086 -- word splitting is how repeated flags are built
-          RENAME_FLAGS=""
-          for pair in $RENAMES; do
-            RENAME_FLAGS="$RENAME_FLAGS --rename $pair"
+          read -r -a pairs <<< "$RENAMES"
+          rename_flags=()
+          for pair in "${pairs[@]}"; do
+            rename_flags+=(--rename "$pair")
           done
-          stitch mend --plan $RENAME_FLAGS --use-cache --slack --format text \
+          stitch mend --plan "${rename_flags[@]}" --use-cache --slack --format text \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
       # 5. Apply while the plan is fresh, then post the summary. Every diff written lands in

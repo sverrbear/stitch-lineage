@@ -27,6 +27,8 @@ jobs:
         metabase: [v0.49.25.2, v0.56.25.1, v0.64.1]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"

@@ -70,6 +70,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=9.0.3",
+    "pytest-cov>=7.0",
     "import-linter>=2",
     "ruff>=0.5",
     "responses>=0.25",
@@ -126,6 +127,16 @@ select = ["E", "F", "W", "I", "B", "C4", "UP", "SIM", "RUF"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# Measure statements and branches across the package, including unimported modules.
+[tool.coverage.run]
+branch = true
+source = ["stitch_lineage"]
+
+[tool.coverage.report]
+fail_under = 90
+precision = 2
+show_missing = true
 
 [tool.importlinter]
 root_packages = ["stitch_lineage"]
